@@ -1,0 +1,123 @@
+[package]
+name = "himalaya"
+description = "CLI to manage emails"
+version = "0.4.0"
+authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
+rust-version = "1.89"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+categories = ["command-line-utilities", "email"]
+keywords = ["cli", "mail", "imap", "smtp", "jmap"]
+homepage = "https://pimalaya.org"
+repository = "https://github.com/pimalaya/himalaya"
+
+[features]
+default = ["rustls-ring", "imap", "smtp", "jmap", "gmail", "msgraph", "feishu", "maildir", "mbox", "sieve", "vendored"]
+native-tls = ["pimalaya-stream/native-tls", "io-pim-discovery?/native-tls", "io-imap?/native-tls", "io-jmap?/native-tls", "io-gmail?/native-tls", "io-msgraph?/native-tls", "io-smtp?/native-tls", "io-managesieve?/native-tls"]
+rustls-aws = ["pimalaya-stream/rustls-aws", "io-pim-discovery?/rustls-aws", "io-imap?/rustls-aws", "io-jmap?/rustls-aws", "io-gmail?/rustls-aws", "io-msgraph?/rustls-aws", "io-smtp?/rustls-aws", "io-managesieve?/rustls-aws"]
+rustls-ring = ["pimalaya-stream/rustls-ring", "io-pim-discovery?/rustls-ring", "io-imap?/rustls-ring", "io-jmap?/rustls-ring", "io-gmail?/rustls-ring", "io-msgraph?/rustls-ring", "io-smtp?/rustls-ring", "io-managesieve?/rustls-ring"]
+imap = ["dep:io-imap", "dep:mail-parser", "dep:rfc2047-decoder", "dep:ureq", "io-imap/client"]
+smtp = ["dep:io-smtp", "dep:mail-parser"]
+jmap = ["dep:io-jmap", "dep:mail-parser", "io-jmap/client", "io-jmap/schemars"]
+gmail = ["dep:io-gmail", "dep:mail-parser", "io-gmail/client", "io-gmail/schemars"]
+msgraph = ["dep:io-msgraph", "dep:mail-parser", "io-msgraph/client", "io-msgraph/schemars"]
+feishu = ["dep:mail-parser", "dep:ureq"]
+maildir = ["dep:convert_case", "dep:io-maildir", "dep:mail-parser", "io-maildir/client", "io-maildir/parser"]
+mbox = ["dep:io-mbox", "dep:mail-parser", "dep:sha2", "io-mbox/client", "io-mbox/serde"]
+m2dir = ["dep:convert_case", "dep:io-m2dir", "dep:mail-parser", "io-m2dir/client"]
+sieve = ["dep:io-managesieve", "io-managesieve/client", "io-managesieve/scram"]
+vendored = ["pimalaya-stream/vendored"]
+# NOTE: the interactive `configure` wizard is retired: `account add` replaces
+# it. The feature stays declared, empty, only so the `#[cfg(feature = "wizard")]`
+# blocks left in the tree keep compiling out instead of warning as unknown.
+wizard = []
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[build-dependencies]
+pimalaya-cli = { version = "0.2.6", default-features = false, features = ["build", "prompt"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[dependencies]
+anyhow = "1"
+ariadne = "0.6"
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+chumsky = { version = "0.13", default-features = false }
+clap = { version = "4.4", features = ["derive", "env", "wrap_help"] }
+convert_case = { version = "0.12", optional = true }
+crossterm = { version = "0.29", default-features = false, features = ["serde"] }
+dirs = "7"
+getrandom = "0.3"
+humansize = "2"
+io-gmail = { version = "0.4", default-features = false, optional = true }
+io-imap = { version = "0.7.1", default-features = false, optional = true }
+io-jmap = { version = "0.4.1", default-features = false, optional = true }
+io-m2dir = { version = "0.2", default-features = false, optional = true }
+io-maildir = { version = "0.3", default-features = false, optional = true }
+io-mbox = { version = "0.1", default-features = false, optional = true }
+io-managesieve = { version = "0.2", default-features = false, optional = true }
+io-msgraph = { version = "0.4", default-features = false, optional = true }
+io-pim-discovery = { version = "0.8", default-features = false, features = ["autoconfig", "pacc", "rfc6186", "rfc8620", "stream"], optional = true }
+io-sasl = { version = "0.1", default-features = false, features = ["scram"] }
+io-smtp = { version = "0.5", default-features = false, optional = true }
+log = "0.4"
+mail-builder = "1"
+mail-parser = { version = "0.11", features = ["full_encoding", "serde"], optional = true }
+mime_guess = "2"
+open = "5"
+percent-encoding = "2"
+pimalaya-cli = { version = "0.2.6", default-features = false, features = ["terminal", "table", "prompt"] }
+pimalaya-config = { version = "0.2.1", default-features = false, features = ["toml", "secret"] }
+pimalaya-stream = { version = "0.3", default-features = false, features = ["std"] }
+# The pinyin a suffix automaton stores instead of the Han characters: one byte
+# per letter against three per character, and a query typed in pinyin finds the
+# message its Han spelling would have.
+pinyin = "0.10"
+rfc2047-decoder = { version = "1", optional = true }
+schemars = { version = "1", features = ["chrono04"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+sha2 = { version = "0.11", optional = true }
+shellexpand = "3.1"
+toml = "1.1"
+toml_edit = "0.25.17"
+url = { version = "2.2", features = ["serde"] }
+# 只当存储引擎用，不注册 FTS5。`bundled` 让 SQLite 由这个 crate 自己编出来，
+# 免得去链系统上的 sqlite3.lib（Windows 上没有那个库，会 LNK1181）。
+rusqlite = { version = "0.40.2", default-features = false, features = ["bundled", "cache"] }
+# An endpoint call is a synchronous one — a command that runs and exits,
+# not a daemon — so the client is small and carries no runtime.
+ureq = { version = "3.4.2", default-features = false, features = ["rustls"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1"
+# 凭据库用 DPAPI 加密，密钥由系统按当前用户保管。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    # `himalaya-secret get` detaches the console it was handed when a shell
+    # captures its output: the window is the shell's, not this program's, and a
+    # console subsystem binary started from a hidden shell opens one of its own.
+    "Win32_System_Console",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 凭据库落在 Keychain 的 generic password 条目里。
+security-framework = "3"
+
+[[bin]]
+name = "himalaya"
+path = "src/main.rs"
+
+[[bin]]
+name = "himalaya-secret"
+path = "src/bin/himalaya_secret.rs"
+
