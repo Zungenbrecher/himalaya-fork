@@ -90,9 +90,11 @@ impl UnreadCommand {
                 // NOTE: a folder the server would not describe is said out loud
                 // rather than counted as one holding nothing new, which is what
                 // answering zero would have meant.
-                Probe::Unreachable => {
+                Probe::Unreachable(mechanism) => {
                     log::warn!(
-                        "freshness not confirmed for `{name}`: the server did not answer the check"
+                        "freshness not confirmed for `{name}`: mechanism={} retryable={}",
+                        mechanism.as_str(),
+                        mechanism.retryable(),
                     );
                 }
             },

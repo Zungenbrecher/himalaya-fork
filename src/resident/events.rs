@@ -11,8 +11,9 @@
 //!
 //! `kind` is always `mail.new`. A failure, a job's progress and a sync's
 //! trouble are not events: a job is read off the `jobs` table through `status`,
-//! and a broken sync off `login.log`. A log that carries everything is a log
-//! nobody reads for any one thing.
+//! and a broken sync reaches the command that met it — the sweep's own failures
+//! are counted and backed off, never written. A log that carries everything is
+//! a log nobody reads for any one thing.
 
 use std::{
     fs,
@@ -44,28 +45,55 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Event {
     /// Grows by one per event and is never reused: the handle a consumer holds.
     pub id: i64,
-    /// Always `mail.new`.
+    /// Always `mail.new`. Kept as a string because a consumer reads it off the
+    /// wire rather than off this struct.
     pub kind: String,
     pub account: String,
-    /// The folder's canonical spelling, as the cache files it.
+    /// The folder's canonical spelling, as the cache files it. `*` when the
+    /// event speaks for the account rather than one folder.
     pub mailbox: String,
     pub uid: u32,
     /// When the event was written, RFC 3339 in the local zone.
     pub at: String,
+    /// Reserved for what an arrival cannot say in the other columns. Always
+    /// `{}` now that a failed sync is no longer an event; the column stays so
+    /// the wire format and the table keep reading logs written before that
+    /// change.
+    pub payload: String,
 }
 
 impl Event {
     /// The line a consumer reads: one JSON object, compact, one per line.
+    ///
+    /// The payload's members are lifted to the top level rather than nested, so
+    /// a consumer reads `mechanism` beside `mailbox` instead of reaching through
+    /// a second object it did not have before.
     pub fn to_json_line(&self) -> String {
-        format!(
-            "{{\"id\":{},\"kind\":\"{}\",\"account\":{},\"mailbox\":{},\"uid\":{},\"at\":{}}}",
+        let mut out = format!(
+            "{{\"id\":{},\"kind\":\"{}\",\"account\":{},\"mailbox\":{},\"uid\":{},\"at\":{}",
             self.id,
             self.kind,
             json_string(&self.account),
             json_string(&self.mailbox),
             self.uid,
             json_string(&self.at),
-        )
+        );
+
+        let members = self
+            .payload
+            .trim()
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or("")
+            .trim();
+
+        if !members.is_empty() {
+            out.push(',');
+            out.push_str(members);
+        }
+
+        out.push('}');
+        out
     }
 }
 
@@ -263,8 +291,13 @@ impl EventStore {
     /// A consumer names the last id it handled, so a consumer that was not
     /// listening when the change happened is served everything since.
     pub fn since(&self, after: i64, limit: u32) -> Result<Vec<Event>> {
+        self.since_kind(after, MAIL_NEW, limit)
+    }
+
+    /// Every event of one kind after the id named, oldest first.
+    pub fn since_kind(&self, after: i64, kind: &str, limit: u32) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, account, mailbox, uid, at
+            "SELECT id, kind, account, mailbox, uid, at, payload
                FROM events
               WHERE id > ?1 AND kind = ?2
               ORDER BY id ASC
@@ -272,7 +305,7 @@ impl EventStore {
         )?;
 
         let rows = stmt
-            .query_map(params![after, MAIL_NEW, limit], |row| {
+            .query_map(params![after, kind, limit], |row| {
                 Ok(Event {
                     id: row.get(0)?,
                     kind: row.get(1)?,
@@ -280,6 +313,34 @@ impl EventStore {
                     mailbox: row.get(3)?,
                     uid: row.get::<_, i64>(4)? as u32,
                     at: row.get(5)?,
+                    payload: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(rows)
+    }
+
+    /// Every event of every kind after the id named, oldest first.
+    pub fn since_any(&self, after: i64, limit: u32) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, account, mailbox, uid, at, payload
+               FROM events
+              WHERE id > ?1
+              ORDER BY id ASC
+              LIMIT ?2",
+        )?;
+
+        let rows = stmt
+            .query_map(params![after, limit], |row| {
+                Ok(Event {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    account: row.get(2)?,
+                    mailbox: row.get(3)?,
+                    uid: row.get::<_, i64>(4)? as u32,
+                    at: row.get(5)?,
+                    payload: row.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -329,6 +390,14 @@ pub struct EventsFollowCommand {
     /// Stop once the log is exhausted, instead of waiting for more.
     #[arg(long)]
     pub once: bool,
+
+    /// Print every kind, not only new messages.
+    ///
+    /// `mail.new` stays the default because that is what a consumer of arrivals
+    /// asked for. Nothing else is written any more, so this only matters for a
+    /// log that still holds rows from before failures stopped being events.
+    #[arg(long)]
+    pub all: bool,
 }
 
 impl EventsCommand {
@@ -345,7 +414,11 @@ impl EventsFollowCommand {
         let mut last = self.since;
 
         loop {
-            let events = store.since(last, 100)?;
+            let events = if self.all {
+                store.since_any(last, 100)?
+            } else {
+                store.since(last, 100)?
+            };
 
             if events.is_empty() {
                 if self.once {
@@ -415,6 +488,7 @@ mod tests {
             mailbox: "Batch \"alerts\"".to_owned(),
             uid: 42,
             at: "2026-11-09T08:31:00+08:00".to_owned(),
+            payload: "{}".to_owned(),
         };
 
         let line = event.to_json_line();

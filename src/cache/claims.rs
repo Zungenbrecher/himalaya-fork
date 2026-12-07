@@ -483,8 +483,7 @@ impl ImapCache {
     }
 
     /// Every claim the account holds, for a caller that reports on it.
-    pub fn claims(&self, account: &str) -> Vec<Claim> {
-        let Ok(mut stmt) = self.conn.prepare(
+    pub fn claims(&self, account: &str) -> Vec<Claim> {        let Ok(mut stmt) = self.conn.prepare(
             "SELECT account, folder, structure, covered, total, bytes,
                     from_uid, to_uid, date_from, date_to, claimed_through_uid,
                     tokenizer, unparsable, consistent, verified_at
@@ -517,6 +516,13 @@ impl ImapCache {
         };
 
         rows.filter_map(Result::ok).collect()
+    }
+
+    /// The claim one structure of an account states, `None` when it states none.
+    pub fn claim_of(&self, account: &str, structure: &str) -> Option<Claim> {
+        self.claims(account)
+            .into_iter()
+            .find(|claim| claim.structure == structure)
     }
 
     /// The months of one claim.

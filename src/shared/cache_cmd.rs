@@ -81,56 +81,70 @@ impl CacheVerifyCommand {
         account: &mut Account,
         client: &mut ImapClient,
     ) -> Result<()> {
-        let _ = account;
-
-        let Some(cache) = client.cache() else {
-            anyhow::bail!(
-                "this account has no local cache, so it holds no claim to check.\n\
-                 Add an `[accounts.<name>.imap.cache]` block with `enabled = true`."
-            );
-        };
-
-        let _ = cache;
-
-        // NOTE: the check is a run like any other: it catches the cache up first,
-        // which is the slow half, so `status` lists it and `shutdown` can stop it
-        // rather than the person waiting on a command with no handle.
-        let account_key = client.cache_account().to_owned();
-        let live = client.cache().and_then(|cache| cache.live_job(&account_key));
-
-        if let Some(job) = &live
-            && job.state == "running"
-        {
-            anyhow::bail!(
-                "another run is already writing this cache (pid {})",
-                job.pid
-            );
-        }
-
-        let job = client.cache().and_then(|cache| match &live {
-            Some(job) => {
-                cache.restart_job(job.id, "verify", "verify");
-                Some(job.id)
-            }
-            None => cache.start_job(&account_key, "verify", "verify", "{}", ""),
-        });
-        client.set_job(job);
-
-        let outcome = compare(printer, client);
-
-        if let (Some(cache), Some(job)) = (client.cache(), job) {
-            match &outcome {
-                Ok(()) => cache.finish_job(job, "done", None),
-                Err(err) => cache.finish_job(job, "failed", Some(&format!("{err:#}"))),
-            };
-        }
-
-        outcome
+        verify(None, printer, account, client)
     }
 }
 
+/// Compares one structure's claims (or all of them) and reports.
+pub fn verify(
+    structure: Option<&'static str>,
+    printer: &mut impl Printer,
+    account: &mut Account,
+    client: &mut ImapClient,
+) -> Result<()> {
+    let _ = account;
+
+    let Some(cache) = client.cache() else {
+        anyhow::bail!(
+            "this account has no local cache, so it holds no claim to check.\n\
+             Add an `[accounts.<name>.imap.cache]` block with `enabled = true`."
+        );
+    };
+
+    let _ = cache;
+
+    // NOTE: the check is a run like any other: it catches the cache up first,
+    // which is the slow half, so `status` lists it and `shutdown` can stop it
+    // rather than the person waiting on a command with no handle.
+    let account_key = client.cache_account().to_owned();
+    let live = client.cache().and_then(|cache| cache.live_job(&account_key));
+
+    if let Some(job) = &live
+        && job.state == "running"
+    {
+        anyhow::bail!(
+            "another run is already writing this cache (pid {})",
+            job.pid
+        );
+    }
+
+    let job = client.cache().and_then(|cache| match &live {
+        Some(job) => {
+            cache.restart_job(job.id, "verify", "verify");
+            Some(job.id)
+        }
+        None => cache.start_job(&account_key, "verify", "verify", "{}", ""),
+    });
+    client.set_job(job);
+
+    let outcome = compare(printer, client, structure);
+
+    if let (Some(cache), Some(job)) = (client.cache(), job) {
+        match &outcome {
+            Ok(()) => cache.finish_job(job, "done", None),
+            Err(err) => cache.finish_job(job, "failed", Some(&format!("{err:#}"))),
+        };
+    }
+
+    outcome
+}
+
 /// Catches the cache up, then compares every claim with the rows it describes.
-fn compare(printer: &mut impl Printer, client: &mut ImapClient) -> Result<()> {
+fn compare(
+    printer: &mut impl Printer,
+    client: &mut ImapClient,
+    structure: Option<&str>,
+) -> Result<()> {
     // NOTE: the check runs over the present. A claim and its rows can agree
     // perfectly about a folder that stopped being current hours ago, and that
     // agreement says nothing about now.
@@ -150,10 +164,14 @@ fn compare(printer: &mut impl Printer, client: &mut ImapClient) -> Result<()> {
         log::warn!("freshness not confirmed for `{name}`: the server did not answer the check");
     }
 
-    let mismatches = client
+    let mut mismatches = client
         .cache()
         .map(|cache| cache.verify_claims(crate::imap::backend::CACHE_ACCOUNT))
         .unwrap_or_default();
+
+    if let Some(structure) = structure {
+        mismatches.retain(|mismatch| mismatch.structure == structure);
+    }
 
     if mismatches.is_empty() {
         printer.out(Message::new(

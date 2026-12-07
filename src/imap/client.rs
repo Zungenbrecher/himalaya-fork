@@ -388,7 +388,18 @@ impl ImapClient {
     /// only when a cell has gone idle — proving a connection that was just used
     /// would spend on every command the round-trip this exists to save.
     pub fn is_alive(&mut self) -> bool {
-        self.raw(b"a0 NOOP\r\n").is_ok()
+        match self.raw(b"a0 NOOP\r\n") {
+            Ok(_) => true,
+            Err(err) => {
+                let mechanism = crate::imap::link::classify(&err);
+                crate::diag::cost!(
+                    "op=noop alive=false mechanism={} retryable={}",
+                    mechanism.as_str(),
+                    mechanism.retryable(),
+                );
+                false
+            }
+        }
     }
 
     /// The automaton, read the first time something needs it.

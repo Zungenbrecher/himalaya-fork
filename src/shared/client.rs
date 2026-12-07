@@ -329,6 +329,7 @@ impl EmailClient {
         page_size: Option<u32>,
         with_attachment: bool,
         by_thread: bool,
+        refresh: bool,
     ) -> Result<Vec<Envelope>> {
         let mailbox = match mailbox {
             Some(mailbox) => Some(self.resolve_mailbox_id(mailbox)?),
@@ -358,6 +359,7 @@ impl EmailClient {
                 page_size,
                 with_attachment,
                 by_thread,
+                refresh,
             ),
             #[cfg(feature = "jmap")]
             BackendClient::Jmap(client) => {
@@ -411,6 +413,7 @@ impl EmailClient {
                     page_size,
                     with_attachment,
                     by_thread,
+                    refresh,
                 )?;
                 (envelopes, client.search_provenance())
             };
@@ -458,6 +461,7 @@ impl EmailClient {
         page_size: Option<u32>,
         with_attachment: bool,
         by_thread: bool,
+        refresh: bool,
     ) -> Result<Vec<Envelope>> {
         if folders.len() <= 1 {
             return self.search_envelopes(
@@ -467,6 +471,7 @@ impl EmailClient {
                 page_size,
                 with_attachment,
                 by_thread,
+                refresh,
             );
         }
         if by_thread {
@@ -490,6 +495,7 @@ impl EmailClient {
                 Some(reach),
                 with_attachment,
                 false,
+                refresh,
             )?);
             provenances.push((folder.clone(), self.search_provenance()));
         }
@@ -694,10 +700,15 @@ impl EmailClient {
             let probe = client.probe(mailbox)?;
 
             if probe.behind() > 0 {
-                client
-                    .catch_up(mailbox)
-                    .map_err(|err| anyhow!("syncing `{mailbox}` failed: {err}"))?;
-                return Ok(Probe::Current);
+                // NOTE: a failed pull is reported as an unconfirmed folder, not
+                // as a failed listing: the pager still answers from the cache
+                // and says the answer is not the present.
+                return match client.catch_up(mailbox) {
+                    Ok(_) => Ok(Probe::Current),
+                    Err(err) => Ok(Probe::Unreachable(
+                        crate::imap::link::classify_anyhow(&err),
+                    )),
+                };
             }
 
             return Ok(probe);
@@ -995,7 +1006,24 @@ impl EmailClient {
 
         #[cfg(feature = "smtp")]
         if let Some(smtp) = self.smtp_client_mut()? {
-            return smtp.send_message(raw).map(|()| false);
+            return match smtp.send_message(raw) {
+                Ok(()) => Ok(false),
+                Err(err) => {
+                    match crate::link::smtp::classify_send(&err) {
+                        // NOTE: the body was being read when it failed, so the
+                        // server may have kept it. Saying "not sent" would be a
+                        // guess, and the guess that sends a message twice.
+                        crate::link::smtp::SendFailure::Ambiguous => Err(anyhow!(
+                            "delivery failed during DATA: the message may already have been sent. \
+                             Check the sent mailbox before sending it again."
+                        )),
+                        failure => Err(err.context(format!(
+                            "delivery failed ({}); nothing was sent",
+                            failure.as_str()
+                        ))),
+                    }
+                }
+            };
         }
 
         #[cfg(feature = "feishu")]

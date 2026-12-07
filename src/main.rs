@@ -111,6 +111,7 @@ mod imap;
 #[cfg(feature = "jmap")]
 mod jmap;
 mod json_schema;
+mod link;
 #[cfg(feature = "m2dir")]
 mod m2dir;
 #[cfg(feature = "maildir")]

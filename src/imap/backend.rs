@@ -102,8 +102,10 @@ pub enum Probe {
     Current,
     /// The server holds this many messages the cache does not.
     Behind(u32),
-    /// The server answered nothing usable about this folder.
-    Unreachable,
+    /// The server answered nothing usable about this folder, and this is the
+    /// mechanism that stopped it: a refused command and a dead connection are
+    /// both "unknown", but only one of them is worth asking again.
+    Unreachable(crate::imap::link::Mechanism),
 }
 
 impl Probe {
@@ -114,7 +116,7 @@ impl Probe {
     /// this number.
     pub fn behind(self) -> u32 {
         match self {
-            Self::Current | Self::Unreachable => 0,
+            Self::Current | Self::Unreachable(_) => 0,
             Self::Behind(count) => count,
         }
     }
@@ -553,6 +555,7 @@ impl ImapClient {
         page_size: Option<u32>,
         with_attachment: bool,
         by_thread: bool,
+        refresh: bool,
     ) -> Result<Vec<Envelope>> {
         let context = self.search_context.clone();
         let mut provenance = Provenance::new();
@@ -566,6 +569,7 @@ impl ImapClient {
                 page_size,
                 with_attachment,
                 by_thread,
+                refresh,
                 &mut provenance,
             )?
         } else {
@@ -577,6 +581,7 @@ impl ImapClient {
                 page_size,
                 with_attachment,
                 by_thread,
+                refresh,
                 &needs,
                 &context.surfaces,
                 &mut provenance,
@@ -610,6 +615,7 @@ impl ImapClient {
         page_size: Option<u32>,
         with_attachment: bool,
         by_thread: bool,
+        refresh: bool,
         provenance: &mut Provenance,
     ) -> Result<Vec<Envelope>> {
         let Some(mailbox) = mailbox else {
@@ -619,9 +625,75 @@ impl ImapClient {
                 page_size,
                 with_attachment,
                 by_thread,
+                refresh,
                 provenance,
             );
         };
+
+        // NOTE: without `--refresh` a search answers from the cache and
+        // nothing else: no SELECT, no probe, no pull. A folder the cache does
+        // not cover says so instead of spending a round trip.
+        if !refresh {
+            let reach = page
+                .unwrap_or(1)
+                .max(1)
+                .saturating_mul(page_size.unwrap_or(DEFAULT_PAGE_SIZE)) as usize;
+            let limit = (!by_thread && default_date_order(query)).then_some(reach);
+
+            let state = self
+                .cache()
+                .and_then(|cache| cache.mailbox_state(CACHE_ACCOUNT, mailbox));
+            let Some(state) = state else {
+                provenance.stale(StaleCache {
+                    missing: 0,
+                    reason: StaleReason::Uncovered,
+                    hint: Some("search --refresh".to_owned()),
+                });
+                provenance.answered(LOCAL);
+                return Ok(Vec::new());
+            };
+
+            let Some(hits) =
+                self.search_mailbox_cached(mailbox, state.uidvalidity, query, limit, None)?
+            else {
+                provenance.stale(StaleCache {
+                    missing: 0,
+                    reason: StaleReason::Uncovered,
+                    hint: Some("search --refresh".to_owned()),
+                });
+                provenance.answered(LOCAL);
+                return Ok(Vec::new());
+            };
+
+            provenance.cache_consulted = true;
+            if let Some(cache) = self.cache() {
+                provenance.cover(cache.coverage(CACHE_ACCOUNT, mailbox));
+            }
+            provenance.answered(LOCAL);
+
+            let hits = order_hits(hits, query.and_then(|q| q.sort.as_deref()), by_thread);
+            let messages: Vec<MessageRef> = hits.iter().map(MessageRef::of).collect();
+            let total = hits.len();
+            let more = limit.is_some_and(|limit| total >= limit);
+            let page_hits = page_envelopes(hits, page, page_size);
+            let work = self.last_work.clone();
+            provenance.searched(Searched {
+                folders: vec![FolderSearched {
+                    name: mailbox.to_owned(),
+                    available: work.available,
+                    scanned: work.scanned,
+                    since: local_time(work.since),
+                    until: local_time(work.until),
+                    hits: total as u32,
+                    messages,
+                }],
+                scanned: work.scanned,
+                hits: total as u32,
+                returned: page_hits.len() as u32,
+                more,
+            });
+            return Ok(page_hits);
+        }
 
         let mbox = parse_mailbox(mailbox)?;
         let select = self.select(mbox, ImapMailboxSelectOptions::default())?;
@@ -788,33 +860,20 @@ impl ImapClient {
             return (None, None);
         };
 
-        // NOTE: 块覆盖的日期区间就是这块自动机能担保的范围。没命中时它说的是
-        // “这段时间里没有”，于是上层的逐封匹配可以把这段整个跳过 —— claim 的用处
-        // 就在这里，丢掉它就等于白白重扫几千封。
-        let window: Option<(chrono::NaiveDate, chrono::NaiveDate)> = {
-            let blocks = store.blocks();
-
-            blocks
-                .first()
-                .and_then(|block| {
-                    chrono::NaiveDate::parse_from_str(&block.from_date, "%Y-%m-%d").ok()
-                })
-                .zip(blocks.last().and_then(|block| {
-                    chrono::NaiveDate::parse_from_str(&block.to_date, "%Y-%m-%d").ok()
-                }))
-        };
-
+        // NOTE: 命中仍然可信：块里确实有这些邮件。未命中不再声称“覆盖的那段
+        // 没有”——逐批追加的块不保证窗口连续（补洞、乱序到达都会打松它），
+        // 据它跳过区间就会漏答。未命中一律交回 trigram 索引与逐封匹配。
         let hits = store.search(pattern.as_bytes());
         eprintln!("sam: pattern={pattern:?} hits={}", hits.len());
 
         if hits.is_empty() {
-            return (None, window);
+            return (None, None);
         }
 
         // NOTE: 自动机只回答“哪些邮件含这个串”，每一条是一个 `(文件夹, UID)`。
         // 它不认文件夹、不排序、不截断，也不读信封 —— 按 `-f` 收窄、回查信封、
         // 排序、取一页，都是搜索层的事。
-        (Some(hits), window)
+        (Some(hits), None)
     }
 
     /// Reads back the envelopes the automaton named.
@@ -892,6 +951,7 @@ impl ImapClient {
         page_size: Option<u32>,
         with_attachment: bool,
         by_thread: bool,
+        refresh: bool,
         needs: &QueryNeeds,
         surfaces: &[SearchSurfaceConfig],
         provenance: &mut Provenance,
@@ -901,22 +961,35 @@ impl ImapClient {
         // first answers for the past while calling itself an answer — the same
         // check the undeclared path has always made, missing here because this
         // path was written for declared surfaces rather than for a cache.
-        match mailbox {
+        if refresh {
+            match mailbox {
             Some(name) => {
                 match self.probe(name)? {
                     Probe::Behind(_) => {
-                        self.catch_up(name)
-                            .map_err(|err| anyhow!("syncing `{name}` failed: {err}"))?;
+                        // NOTE: a failed pull is answered from the cache rather
+                        // than raised: the folder is named as unconfirmed and
+                        // the other folders still answer.
+                        if let Err(err) = self.catch_up(name) {
+                            let mechanism = crate::imap::link::classify_anyhow(&err);
+                            record_stale(
+                                provenance,
+                                Freshness::Stale {
+                                    missing: 0,
+                                    reason: stale_reason_of(mechanism),
+                                },
+                                name,
+                            );
+                        }
                     }
                     Probe::Current => {}
                     // NOTE: the folder is reported as unconfirmed rather than
                     // failing the search: one folder's silence is not the
                     // query's failure, but it is also not a current answer.
-                    Probe::Unreachable => record_stale(
+                    Probe::Unreachable(mechanism) => record_stale(
                         provenance,
                         Freshness::Stale {
                             missing: 0,
-                            reason: StaleReason::Unreachable,
+                            reason: stale_reason_of(mechanism),
                         },
                         name,
                     ),
@@ -934,6 +1007,7 @@ impl ImapClient {
                         name,
                     );
                 }
+            }
             }
         }
 
@@ -1349,6 +1423,7 @@ impl ImapClient {
         page_size: Option<u32>,
         with_attachment: bool,
         by_thread: bool,
+        refresh: bool,
         provenance: &mut Provenance,
     ) -> Result<Vec<Envelope>> {
         let reach = page
@@ -1392,18 +1467,51 @@ impl ImapClient {
         let mut cache_answered = false;
         let mut server_answered_any = false;
 
+        // NOTE: a folder the cache never finished pulling is not answered, and
+        // the answer says so: silence would read as "no such mail" rather than
+        // "this folder was not searched". `--refresh` reads such a folder from
+        // the server instead, so it is not reported here.
+        if !refresh
+            && let Some(cache) = self.cache()
+        {
+            let uncovered: Vec<String> = cache
+                .mailbox_states(CACHE_ACCOUNT)
+                .into_iter()
+                .filter(|(_, state)| !state.complete)
+                .map(|(name, _)| name)
+                .collect();
+            if !uncovered.is_empty() {
+                provenance.stale(StaleCache {
+                    missing: 0,
+                    reason: StaleReason::Uncovered,
+                    hint: Some("search --refresh".to_owned()),
+                });
+                diag::search!(
+                    "op=uncovered folders={}",
+                    diag::quoted(&uncovered.join(", "))
+                );
+            }
+        }
+
         for (mailbox, uid_validity) in self.cached_mailboxes() {
             // The cache is checked against the server before it answers: a
             // pull ends at some instant, and mail arriving after it is mail
             // the cache does not hold.
-            let state = self
-                .cache()
-                .and_then(|cache| cache.mailbox_state(CACHE_ACCOUNT, &mailbox));
-            let freshness = match &state {
-                Some(state) if state.uidvalidity == uid_validity => {
-                    self.reconcile_cache(&mailbox, state, None, true)
+            // NOTE: without `--refresh` the cache is read as it stands: no
+            // probe, no catch-up. The answer names its coverage instant, so a
+            // stale answer is visible rather than implied.
+            let freshness = if refresh {
+                let state = self
+                    .cache()
+                    .and_then(|cache| cache.mailbox_state(CACHE_ACCOUNT, &mailbox));
+                match &state {
+                    Some(state) if state.uidvalidity == uid_validity => {
+                        self.reconcile_cache(&mailbox, state, None, true)
+                    }
+                    _ => Freshness::Current,
                 }
-                _ => Freshness::Current,
+            } else {
+                Freshness::Current
             };
 
             let Some(mailbox_hits) =
@@ -1784,21 +1892,33 @@ impl ImapClient {
         server_uid_next: Option<u32>,
         catch_up: bool,
     ) -> Freshness {
-        let uid_next = match server_uid_next {
-            Some(uid_next) => Some(uid_next),
-            None => parse_mailbox(mailbox)
-                .ok()
-                .and_then(|mbox| {
-                    self.status(mbox, vec![StatusDataItemName::UidNext].into())
-                        .ok()
-                })
-                .and_then(|items| status_uid_next(items.as_slice())),
+        let (uid_next, mechanism) = match server_uid_next {
+            Some(uid_next) => (Some(uid_next), crate::imap::link::Mechanism::Other),
+            None => match parse_mailbox(mailbox) {
+                Ok(mbox) => match self.status(mbox, vec![StatusDataItemName::UidNext].into()) {
+                    Ok(items) => (
+                        status_uid_next(items.as_slice()),
+                        crate::imap::link::Mechanism::Other,
+                    ),
+                    Err(err) => {
+                        let mechanism = crate::imap::link::classify(&err);
+                        diag::cost!(
+                            "op=reconcile mailbox={} mechanism={} retryable={}",
+                            diag::quoted(mailbox),
+                            mechanism.as_str(),
+                            mechanism.retryable(),
+                        );
+                        (None, mechanism)
+                    }
+                },
+                Err(_) => (None, crate::imap::link::Mechanism::Other),
+            },
         };
 
         let Some(uid_next) = uid_next else {
             return Freshness::Stale {
                 missing: 0,
-                reason: StaleReason::Unreachable,
+                reason: stale_reason_of(mechanism),
             };
         };
 
@@ -1847,9 +1967,9 @@ impl ImapClient {
                 missing: server_top.saturating_sub(report.max_pulled_uid),
                 reason: StaleReason::Skipped,
             },
-            Err(_) => Freshness::Stale {
+            Err(err) => Freshness::Stale {
                 missing,
-                reason: StaleReason::Unreachable,
+                reason: stale_reason_of(crate::imap::link::classify_anyhow(&err)),
             },
         }
     }
@@ -2597,10 +2717,35 @@ impl ImapClient {
             Some(top) => max_uid >= top,
             None => true,
         };
+
+        // NOTE: 窗口内没有 UID，而服务器上这个文件夹不是空的——邮件全部在
+        // pull 窗口之外。把游标推进到 `uidnext - 1`，让下一轮 probe 答
+        // `Current`：窗口内确实没有缺的。否则这样的文件夹永远 `Behind`，
+        // 每一轮都为它付一次 `STATUS` + `SEARCH`，永不收敛。
+        //
+        // `complete` 在这条路径上的含义是"窗口内完整"，不是"全量完整"：
+        // 表里没有别的列能表达这个差别。窗口外导入的旧邮件不会被
+        // `SENTSINCE` 返回，即使它的 UID 在游标之上——游标说的是窗口覆盖了
+        // 什么，不是它以下的每个 UID 都被持有。
+        //
+        // 游标越过空缓存是无害的：下一次 pull 会把它夹回 `highest_uid`
+        // （见上面 `start` 的计算），而多算一个起点不会拉回历史，窗口由
+        // 服务器过滤。新邮件到达会让 `uidnext` 变大，`probe` 照常答
+        // `Behind`，与这条记录无关。
+        let pulled_cursor = if top.is_none()
+            && max_uid == 0
+            && horizon.is_some()
+            && exists > 0
+        {
+            uid_next.saturating_sub(1)
+        } else {
+            max_uid
+        };
+
         let state = MailboxState {
             uidvalidity: uid_validity,
             uidnext: uid_next,
-            max_pulled_uid: max_uid,
+            max_pulled_uid: pulled_cursor,
             complete,
         };
 
@@ -2800,6 +2945,9 @@ impl ImapClient {
                 continue;
             };
             let Ok(parsed) = part::parse(raw) else {
+                // NOTE: 一封解析不了的正文再读一遍也不会变；标记它，否则每一轮
+                // 补索引都会重选、重读、再失败一次。
+                let _ = cache.mark_indexed(CACHE_ACCOUNT, mailbox, uid_validity, message.uid);
                 continue;
             };
 
@@ -2824,10 +2972,13 @@ impl ImapClient {
                 .write_terms(CACHE_ACCOUNT, mailbox, uid_validity, message.uid, &terms)
                 .is_none()
             {
-                bail!(
-                    "cannot write the terms of UID {} of `{mailbox}`",
+                // NOTE: 写不进去多半是另一个写者持着锁超过了等待时间。跳过这一封，
+                // 别让一次锁冲突废掉整轮补索引 —— 它没有标记，下一轮会再选中。
+                debug!(
+                    "cannot write the terms of UID {} of `{mailbox}`; leaving it unindexed",
                     message.uid
                 );
+                continue;
             }
 
             let body_text = body_plain_text(&parsed);
@@ -2842,10 +2993,11 @@ impl ImapClient {
                 )
                 .is_none()
             {
-                bail!(
-                    "cannot write the search text of UID {} of `{mailbox}`",
+                debug!(
+                    "cannot write the search text of UID {} of `{mailbox}`; leaving it unindexed",
                     message.uid
                 );
+                continue;
             }
 
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -2942,10 +3094,6 @@ impl ImapClient {
     /// already marked as handled by the migration, so this never reaches back
     /// into the account's history.
     pub fn fill_sam(&mut self, mailbox: &str) -> Result<u32> {
-        if self.sam.is_none() {
-            return Ok(0);
-        }
-
         let mailbox = crate::imap::cache::normalize_mailbox(mailbox);
 
         let Some(uid_validity) = self
@@ -3020,8 +3168,23 @@ impl ImapClient {
     /// runs out is the oldest one, and eviction takes from the same end. A
     /// message that does not fit is dropped rather than widening the window.
     pub fn feed_sam(&mut self, mut entries: Vec<SamEntry>) -> Result<u32> {
-        if self.sam.is_none() || entries.is_empty() {
+        if entries.is_empty() {
             return Ok(0);
+        }
+
+        // NOTE: 同步路径不会先跑一次正文搜索，所以这里按需打开：只读可写块，
+        // 老块留作元数据。以前这里看 `self.sam` 为空就直接返回 0 —— 自动机
+        // 于是从来没有在邮件到达时前进过，只剩重建工具一条路。
+        if self.sam.is_none()
+            && let Some((dir, config)) = self.sam_pending.clone()
+        {
+            match crate::imap::sam::SamStore::open_for_append(&dir, config) {
+                Ok(store) => self.sam = Some(store),
+                Err(err) => {
+                    eprintln!("sam: cannot open the store to append: {err:#}");
+                    return Ok(0);
+                }
+            }
         }
 
         // NOTE: the day is the unit a block states, and the order it is filled in
@@ -3251,16 +3414,34 @@ fn first_round(body: &str) -> &str {
 
         let mbox = parse_mailbox(mailbox)?;
 
-        let uid_next = self
-            .status(mbox, vec![StatusDataItemName::UidNext].into())
-            .ok()
-            .and_then(|items| status_uid_next(items.as_slice()));
+        let reply = self.status(mbox, vec![StatusDataItemName::UidNext].into());
+
+        let (uid_next, mechanism) = match &reply {
+            Ok(items) => (
+                status_uid_next(items.as_slice()),
+                crate::imap::link::Mechanism::Other,
+            ),
+            Err(err) => {
+                // NOTE: the mechanism is recorded here and nowhere else, so a
+                // folder that kept failing is told apart from one the server
+                // refused once. The action still answers `Unreachable`: what
+                // this note adds is the reason, not a new decision.
+                let mechanism = crate::imap::link::classify(err);
+                diag::cost!(
+                    "op=probe mailbox={} mechanism={} retryable={}",
+                    diag::quoted(mailbox),
+                    mechanism.as_str(),
+                    mechanism.retryable(),
+                );
+                (None, mechanism)
+            }
+        };
 
         let Some(uid_next) = uid_next else {
             // NOTE: a server that will not answer is not a folder known to be
             // current, and it is not a folder known to hold nothing new either.
             // Both readings would be a promise nobody made.
-            return Ok(Probe::Unreachable);
+            return Ok(Probe::Unreachable(mechanism));
         };
 
         let cursor = self
@@ -3335,16 +3516,32 @@ fn first_round(body: &str) -> &str {
         for target in targets {
             match self.probe(&target)? {
                 Probe::Current => {}
-                Probe::Behind(_) => {
-                    let count = self
-                        .catch_up(&target)
-                        .map_err(|err| anyhow!("syncing `{target}` failed: {err}"))?;
-                    out.pulled.push((target, count));
-                }
+                Probe::Behind(_) => match self.catch_up(&target) {
+                    Ok(count) => out.pulled.push((target, count)),
+                    // NOTE: one folder's failed pull is collected rather than
+                    // raised: the answer says that folder's freshness was not
+                    // confirmed, and the folders after it are still pulled.
+                    Err(err) => {
+                        let mechanism = crate::imap::link::classify_anyhow(&err);
+                        diag::cost!(
+                            "op=catch-up mailbox={} confirmed=false mechanism={}",
+                            diag::quoted(&target),
+                            mechanism.as_str(),
+                        );
+                        out.unreachable.push(target);
+                    }
+                },
                 // NOTE: the folder is kept apart from the ones that were pulled,
                 // so an answer built from this can say its freshness was not
                 // confirmed instead of claiming to be the present.
-                Probe::Unreachable => out.unreachable.push(target),
+                Probe::Unreachable(mechanism) => {
+                    diag::cost!(
+                        "op=catch-up mailbox={} confirmed=false mechanism={}",
+                        diag::quoted(&target),
+                        mechanism.as_str(),
+                    );
+                    out.unreachable.push(target);
+                }
             }
         }
 
@@ -4442,11 +4639,13 @@ fn index_cached(
 
     // The second pass: each message's own terms, with those counts in hand.
     for message in &messages {
-        // A machine writes no name anyone looks for, so its mail is left out
-        // whether or not a body of it happens to be in the cache.
-        if is_bulk_message(&message.envelope, bulk) {
+        // NOTE: 机器邮件不携带任何人要找的名字，所以它的 terms 不写；但正文
+        // 已经在缓存里时，全文索引没有理由再跳过它 —— 那是本地 CPU，不花带宽，
+        // 而跳过意味着它的错误码、批次号永远搜不到。
+        let bulk_message = is_bulk_message(&message.envelope, bulk);
+
+        if bulk_message {
             bulk_skipped += 1;
-            continue;
         }
 
         let Some(raw) = message.raw.as_deref() else {
@@ -4470,42 +4669,52 @@ fn index_cached(
             debug!("cannot read the body of UID {} of `{mailbox}`", message.uid);
             unparsable += 1;
             unparsable_uids.push(message.uid);
+
+            // NOTE: 解析不了的正文再读一遍也不会变；标记它，否则每一轮索引都
+            // 会把它重新选出来、再失败一次。
+            let _ = cache.mark_indexed(CACHE_ACCOUNT, mailbox, uid_validity, message.uid);
             continue;
         };
 
-        let displayed = body_terms(&body_tokens(&parsed), &counts, ceiling);
-        let terms = indexed_terms(
-            &displayed,
-            &message_address_tokens(&message.envelope, &parsed),
-            &attachment_names(&parsed),
-        );
-
-        if cache
-            .write_terms(CACHE_ACCOUNT, mailbox, uid_validity, message.uid, &terms)
-            .is_none()
-        {
-            bail!(
-                "cannot write the terms of UID {} of `{mailbox}`",
-                message.uid
-            );
-        }
-        if cache
-            .write_display_terms(
-                CACHE_ACCOUNT,
-                mailbox,
-                uid_validity,
-                message.uid,
-                &displayed,
-            )
-            .is_none()
-        {
-            bail!(
-                "cannot write the displayed terms of UID {} of `{mailbox}`",
-                message.uid
-            );
-        }
-
         let body_text = body_plain_text(&parsed);
+
+        if !bulk_message {
+            let displayed = body_terms(&body_tokens(&parsed), &counts, ceiling);
+            let terms = indexed_terms(
+                &displayed,
+                &message_address_tokens(&message.envelope, &parsed),
+                &attachment_names(&parsed),
+            );
+
+            if cache
+                .write_terms(CACHE_ACCOUNT, mailbox, uid_validity, message.uid, &terms)
+                .is_none()
+            {
+                bail!(
+                    "cannot write the terms of UID {} of `{mailbox}`",
+                    message.uid
+                );
+            }
+            if cache
+                .write_display_terms(
+                    CACHE_ACCOUNT,
+                    mailbox,
+                    uid_validity,
+                    message.uid,
+                    &displayed,
+                )
+                .is_none()
+            {
+                bail!(
+                    "cannot write the displayed terms of UID {} of `{mailbox}`",
+                    message.uid
+                );
+            }
+
+            kept += terms.len() as u32;
+            distinct.extend(terms);
+        }
+
         if cache
             .write_fts(
                 CACHE_ACCOUNT,
@@ -4523,9 +4732,11 @@ fn index_cached(
             );
         }
 
+        // NOTE: 标记的是“这一封已经处理过”，不是“它的正文还在”：一次流式
+        // 索引读完正文就扔，`indexed_at` 是唯一能说明它进过索引的东西。
+        let _ = cache.mark_indexed(CACHE_ACCOUNT, mailbox, uid_validity, message.uid);
+
         indexed += 1;
-        kept += terms.len() as u32;
-        distinct.extend(terms);
     }
 
     // A machine's mail and a body the cache does not hold were not read, so
@@ -5557,6 +5768,18 @@ impl Provenance {
             stale: self.stale,
             searched: self.searched,
         }
+    }
+}
+
+/// The stale reason a mechanism amounts to.
+///
+/// Every mechanism but a timeout reads as "could not be reached": the caller's
+/// promise is the same (the folder was not confirmed), and only the wait is
+/// worth naming differently, a timeout being the one a retry may fix.
+fn stale_reason_of(mechanism: crate::imap::link::Mechanism) -> StaleReason {
+    match mechanism {
+        crate::imap::link::Mechanism::Timeout => StaleReason::Timeout,
+        _ => StaleReason::Unreachable,
     }
 }
 

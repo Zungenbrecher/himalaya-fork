@@ -20,6 +20,8 @@ pub mod cache_cmd;
 pub mod sam_cmd;
 pub mod unread;
 pub mod index;
+#[cfg(feature = "imap")]
+pub mod utility;
 #[cfg(backend)]
 pub mod envelope;
 #[cfg(backend)]

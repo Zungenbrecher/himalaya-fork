@@ -235,18 +235,25 @@ pub struct StaleCache {
 pub enum StaleReason {
     /// The server could not be reached to check, or the catch-up failed.
     Unreachable,
+    /// The server was answering and the wait ran out.
+    Timeout,
     /// More newer messages than a search catches up on unasked.
     TooMany,
     /// The check or the catch-up was deliberately skipped.
     Skipped,
+    /// The cache does not hold the folder at all, and the search was not
+    /// asked to read it from the server.
+    Uncovered,
 }
 
 impl StaleReason {
     fn sentence(self) -> &'static str {
         match self {
             Self::Unreachable => "the server could not be reached to check for newer mail",
+            Self::Timeout => "the server did not answer within the time allowed",
             Self::TooMany => "too many to catch up on unasked",
             Self::Skipped => "the check for newer mail was skipped",
+            Self::Uncovered => "the cache does not hold this folder, and `--refresh` was not given",
         }
     }
 }

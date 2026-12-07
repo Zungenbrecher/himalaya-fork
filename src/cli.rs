@@ -120,7 +120,6 @@ pub enum Command {
     Folders(MailboxListCommand),
     /// 维护本地副本：补、重建、校验。
     #[cfg(feature = "imap")]
-    #[command(subcommand)]
     Utility(UtilityCommand),
     /// Report what the running task is doing.
     Status(StatusCommand),
@@ -325,6 +324,7 @@ impl Command {
                         cmd.recipient,
                         cmd.has_attachment,
                         cmd.thread,
+                        cmd.refresh,
                         cmd.query.as_deref().unwrap_or_default(),
                         printer.is_json(),
                     )
@@ -460,19 +460,21 @@ fn needs_login(cmd: &Command) -> bool {
     }
 }
 
-/// 维护本地副本的动作。
+/// 维护本地副本：先选动词，再选名词。
 #[cfg(feature = "imap")]
-#[derive(Debug, Subcommand)]
-pub enum UtilityCommand {
-    /// 补信封与正文的缺口。
-    Download(DownloadCommand),
-    /// 重建搜索索引。
-    Index(IndexCommand),
-    /// 修缓存的边、整体重建，或只校验。
-    #[command(subcommand)]
-    Cache(CacheCommand),
-    /// 重建后缀自动机。
-    Sam(crate::shared::sam_cmd::SamRebuildCommand),
+#[derive(Debug, clap::Args)]
+pub struct UtilityCommand {
+    /// 完全重建、修复缺口，或只检查。
+    #[arg(value_enum)]
+    pub action: crate::shared::utility::Action,
+
+    /// 正文（含附件）、索引，或自动机覆盖的正文。
+    #[arg(value_enum)]
+    pub subject: crate::shared::utility::Subject,
+
+    /// 范围：`--folders` / `--since` / `--until` / `--limit`。
+    #[command(flatten)]
+    pub inner: crate::cache::cli::ImapCacheCommand,
 }
 
 #[cfg(feature = "imap")]
@@ -483,12 +485,13 @@ impl UtilityCommand {
         account: &mut crate::account::context::Account,
         client: &mut crate::imap::client::ImapClient,
     ) -> Result<()> {
-        match self {
-            Self::Download(cmd) => cmd.execute(printer, account, client),
-            Self::Index(cmd) => cmd.execute(printer, account, client),
-            Self::Cache(cmd) => cmd.execute(printer, account, client),
-            Self::Sam(cmd) => crate::shared::sam_cmd::SamCommand::Rebuild(cmd)
-                .execute(printer, account, client),
-        }
+        crate::shared::utility::run(
+            self.action,
+            self.subject,
+            self.inner,
+            printer,
+            account,
+            client,
+        )
     }
 }

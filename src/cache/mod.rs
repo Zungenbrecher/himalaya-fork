@@ -246,7 +246,7 @@ impl ImapCache {
         // moment is the shape of a normal day now, and WAL allows one writer:
         // without a timeout the second one gets `SQLITE_BUSY` as an error rather
         // than a wait.
-        conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+        conn.busy_timeout(std::time::Duration::from_secs(60)).ok()?;
 
         if let Err(err) = Self::init(&conn) {
             diag::cost!(
@@ -798,6 +798,37 @@ impl ImapCache {
             "SELECT uid FROM messages
               WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE
                 AND uidvalidity = ?3 AND sam_at IS NULL
+              ORDER BY uid",
+        ) else {
+            return Vec::new();
+        };
+
+        let Ok(rows) = stmt.query_map(params![account, mailbox, uid_validity as i64], |r| {
+            r.get::<_, i64>(0)
+        }) else {
+            return Vec::new();
+        };
+
+        rows.filter_map(|row| row.ok()).map(|uid| uid as u32).collect()
+    }
+
+    /// The UIDs of a mailbox whose body is held but whose full-text row is not.
+    ///
+    /// Read off `messages_fts` rather than `indexed_at`: rows written before the
+    /// marker existed carry no timestamp while the index does hold them, so the
+    /// marker alone would offer a message the index already answers.
+    pub fn uids_without_fts(
+        &self,
+        account: &str,
+        mailbox: &str,
+        uid_validity: u32,
+    ) -> Vec<u32> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT uid FROM messages m
+              WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE
+                AND uidvalidity = ?3 AND raw IS NOT NULL
+                AND indexed_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.rowid)
               ORDER BY uid",
         ) else {
             return Vec::new();
@@ -2136,6 +2167,31 @@ impl ImapCache {
         Some(())
     }
 
+    /// Drops the index rows of one mailbox, keeping every message row.    ///
+    /// What a search reads is derived from the bodies; dropping it says nothing
+    /// about the mail. `indexed_at` goes back to null with the rows, so the next
+    /// index pass reads the same bodies and writes them again.
+    pub fn clear_index(&self, account: &str, mailbox: &str) -> Option<()> {
+        self.conn
+            .execute(
+                "DELETE FROM messages_fts WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE",
+                params![account, mailbox],
+            )
+            .ok()?;
+
+        self.drop_terms(account, mailbox)?;
+
+        self.conn
+            .execute(
+                "UPDATE messages SET indexed_at = NULL
+                  WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE",
+                params![account, mailbox],
+            )
+            .ok()?;
+
+        Some(())
+    }
+
     /// Writes one message's searchable text into the trigram index, replacing
     /// whatever an earlier pass wrote for it.
     ///
@@ -2202,6 +2258,24 @@ impl ImapCache {
             )
             .ok()?;
         if indexed == 0 {
+            return None;
+        }
+
+        // NOTE: 索引只覆盖被索引过的那部分邮件。有正文却从未索引的邮件意味着
+        // 这一箱的否定答案不可信 —— 答 None，让搜索回落到子串匹配，而不是把
+        // “索引里没有”说成“邮件里没有”。
+        let unindexed: i64 = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM messages
+                  WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE
+                    AND uidvalidity = ?3 AND indexed_at IS NULL AND raw IS NOT NULL",
+                params![account, mailbox, uidvalidity as i64],
+                |row| row.get(0),
+            )
+            .ok()?;
+
+        if unindexed > 0 {
             return None;
         }
 

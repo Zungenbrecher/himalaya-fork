@@ -28,6 +28,7 @@ use pimalaya_config::toml::TomlConfig;
 
 use crate::{
     config::Config,
+    diag,
     imap::{
         backend::{CACHE_ACCOUNT, Probe},
         client::{ImapClient, build_imap_client},
@@ -44,7 +45,7 @@ pub const TASK: &str = "login";
 
 /// How often a folder no watcher sits on is swept, when the account names no
 /// `imap.interval`.
-const DEFAULT_INTERVAL: Duration = Duration::from_secs(300);
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long a login waits for the process it started to publish itself.
 ///
@@ -322,7 +323,7 @@ fn serve(config_paths: &[PathBuf]) -> Result<()> {
         }
 
         let watched: Vec<String> = imap.watch.clone();
-        let (provoke, provoked) = mpsc::channel::<()>();
+        let (provoke, provoked) = mpsc::channel::<String>();
 
         let sweep_name = name.clone();
         let sweep_paths = config_paths.to_vec();
@@ -370,15 +371,20 @@ fn serve(config_paths: &[PathBuf]) -> Result<()> {
 ///
 /// A sweep that fails is reported and retried on the account's interval: an
 /// outage is not a reason to stop keeping the other accounts current, and it is
-/// not a reason to stop trying this one either.
+/// not a reason to stop trying this one either. Failures widen that interval
+/// (see [`sweep_backoff`]) so a server that keeps refusing is not hammered.
+/// Nothing about a failed sync is persisted and nothing is logged by default:
+/// the mechanism goes out on `--debug cost` when a run asks for it.
 fn sweep_forever(
     name: String,
     config_paths: Vec<PathBuf>,
     events: Arc<Mutex<EventStore>>,
     notify: mpsc::Sender<Event>,
-    provoked: mpsc::Receiver<()>,
+    provoked: mpsc::Receiver<String>,
 ) {
     let mut interval = DEFAULT_INTERVAL;
+    let mut failed_rounds: u32 = 0;
+    let mut priority: Option<String> = None;
 
     // NOTE: the connection is opened once and kept. Rebuilding it every sweep
     // cost a TLS handshake and an authentication — and, on an account whose
@@ -392,33 +398,76 @@ fn sweep_forever(
         // that waits five minutes before looking is a login whose first answer
         // is five minutes stale, and the account's interval is about staying
         // current, not about starting late.
-        match sweep_once(&name, &config_paths, &events, &notify, &mut held) {
-            Ok(span) => interval = span,
+        match sweep_once(&name, &config_paths, &events, &notify, &mut held, priority.as_deref()) {
+            Ok((span, failures)) => {
+                interval = span;
+                if failures == 0 {
+                    failed_rounds = 0;
+                } else {
+                    failed_rounds = failed_rounds.saturating_add(1);
+                }
+            }
             Err(err) => {
-                log::warn!("sweeping `{name}` failed: {err:#}");
+                diag::cost!(
+                    "op=sweep account={} error={}",
+                    diag::quoted(name.as_str()),
+                    diag::quoted(&format!("{err:#}")),
+                );
                 // NOTE: the connection is dropped too, because the failure may
                 // be its own. A folder the server will not describe is not a
                 // failure, so a `Probe::Unreachable` keeps it.
                 held = None;
                 interval = DEFAULT_INTERVAL;
+                failed_rounds = failed_rounds.saturating_add(1);
             }
         }
 
+        let wait = if failed_rounds == 0 {
+            interval
+        } else {
+            sweep_backoff(interval, failed_rounds)
+        };
+
         // NOTE: a watcher's wake and the account's interval are the same
         // decision seen from two ends — sweep now, or sweep when the clock says.
-        match provoked.recv_timeout(interval) {
-            Ok(())
-            | Err(mpsc::RecvTimeoutError::Timeout)
-            | Err(mpsc::RecvTimeoutError::Disconnected) => {}
-        }
+        // A disconnected channel says no watcher will ever wake this sweep:
+        // sleeping the wait is what turns the account back into a poll instead
+        // of a loop that re-sweeps as fast as the CPU allows.
+        priority = match provoked.recv_timeout(wait) {
+            Ok(folder) => Some(folder),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                thread::sleep(wait);
+                None
+            }
+        };
 
         // NOTE: a burst of arrivals provokes once per message; the floor keeps
-        // that from becoming one sweep per message.
-        if provoked.try_recv().is_ok() {
+        // that from becoming one sweep per message. The last arrival names the
+        // folder the next sweep works first.
+        if let Ok(folder) = provoked.try_recv() {
             thread::sleep(PROVOKE_FLOOR);
-            while provoked.try_recv().is_ok() {}
+            let mut last = folder;
+            while let Ok(folder) = provoked.try_recv() {
+                last = folder;
+            }
+            priority = Some(last);
         }
     }
+}
+
+/// The wait before the next sweep, widened by how many rounds failed in a row.
+///
+/// The factor is 1, 2, 4 then 8 times the account's interval, capped at 30
+/// minutes: a server that refuses once is asked again on the normal beat, one
+/// that keeps refusing backs off instead of being hammered. The caller resets
+/// the count on the first clean round.
+fn sweep_backoff(interval: Duration, failed_rounds: u32) -> Duration {
+    let factor = 1u32 << failed_rounds.min(3);
+
+    interval
+        .saturating_mul(factor)
+        .min(Duration::from_secs(30 * 60))
 }
 
 /// Watches one folder and says when something arrives.
@@ -430,7 +479,7 @@ fn watch_forever(
     name: String,
     config_paths: Vec<PathBuf>,
     folder: String,
-    provoke: mpsc::Sender<()>,
+    provoke: mpsc::Sender<String>,
 ) {
     loop {
         match watch_once(&name, &config_paths, &folder, &provoke) {
@@ -453,7 +502,7 @@ fn watch_once(
     name: &str,
     config_paths: &[PathBuf],
     folder: &str,
-    provoke: &mpsc::Sender<()>,
+    provoke: &mpsc::Sender<String>,
 ) -> Result<()> {
     let mut config =
         Config::from_paths_or_default(config_paths)?.ok_or_else(|| anyhow!(NO_CONFIG_HINT))?;
@@ -472,7 +521,7 @@ fn watch_once(
                 // NOTE: the sweep is what pulls, and what writes the event once
                 // the message is in the cache. Announcing it here would name a
                 // message a consumer could not yet read.
-                let _ = provoke.send(());
+                let _ = provoke.send(folder.to_owned());
             }
             Ok(Ok(_)) => {
                 // A flag change or a removal is not an arrival: what this
@@ -498,7 +547,8 @@ fn sweep_once(
     events: &Arc<Mutex<EventStore>>,
     notify: &mpsc::Sender<Event>,
     held: &mut Option<ImapClient>,
-) -> Result<Duration> {
+    priority: Option<&str>,
+) -> Result<(Duration, usize)> {
     let mut config =
         Config::from_paths_or_default(config_paths)?.ok_or_else(|| anyhow!(NO_CONFIG_HINT))?;
 
@@ -544,8 +594,24 @@ fn sweep_once(
         .unwrap_or_default();
 
     if folders.is_empty() {
-        return Ok(interval);
+        return Ok((interval, 0));
     }
+
+    // NOTE: a watcher's arrival names the folder it saw. Working it first keeps
+    // a folder that just received mail from waiting behind a full account's
+    // worth of folders that have nothing new.
+    let mut folders = folders;
+    if let Some(priority) = priority
+        && let Some(at) = folders
+            .iter()
+            .position(|folder| folder.eq_ignore_ascii_case(priority))
+    {
+        let one = folders.remove(at);
+        folders.insert(0, one);
+    }
+
+    let mut auth_refused = false;
+    let mut failures = 0usize;
 
     for folder in folders {
         // NOTE: the mark is read before the pull, so everything above it after
@@ -555,17 +621,61 @@ fn sweep_once(
             .and_then(|cache| cache.highest_uid(CACHE_ACCOUNT, &folder))
             .unwrap_or(0);
 
+        let started = std::time::Instant::now();
+
         match client.probe(&folder)? {
             Probe::Current => continue,
             Probe::Behind(_) => {
-                client
-                    .catch_up(&folder)
-                    .map_err(|err| anyhow!("syncing `{folder}` failed: {err}"))?;
+                // NOTE: one folder's failed pull is that folder's business. The
+                // sweep records the mechanism and carries on, so the folders
+                // after it are not left unswept by the one before.
+                if let Err(err) = client.catch_up(&folder) {
+                    let mechanism = crate::imap::link::classify_anyhow(&err);
+                    failures += 1;
+                    if mechanism == crate::imap::link::Mechanism::Auth {
+                        auth_refused = true;
+                    }
+                    diag::cost!(
+                        "op=sweep mailbox={} mechanism={} retryable={} waited_ms={}",
+                        diag::quoted(folder.as_str()),
+                        mechanism.as_str(),
+                        mechanism.retryable(),
+                        started.elapsed().as_millis(),
+                    );
+                    // NOTE: a connection that is gone cannot carry the folders
+                    // after this one, and keeping it would fail every round that
+                    // follows. Answering `Err` makes `sweep_forever` drop the
+                    // held client so the next round opens a fresh one.
+                    if mechanism == crate::imap::link::Mechanism::Closed {
+                        return Err(anyhow!(
+                            "syncing `{folder}` found the connection closed"
+                        ));
+                    }
+                    continue;
+                }
             }
-            Probe::Unreachable => {
-                log::warn!(
-                    "freshness not confirmed for `{folder}`: the server did not answer the check"
+            Probe::Unreachable(mechanism) => {
+                failures += 1;
+                // NOTE: a refused credential is not going to start working on
+                // the next round, so the account is left alone for an hour
+                // instead of being asked again every interval.
+                if mechanism == crate::imap::link::Mechanism::Auth {
+                    auth_refused = true;
+                }
+                diag::cost!(
+                    "op=probe mailbox={} mechanism={} retryable={} waited_ms={}",
+                    diag::quoted(folder.as_str()),
+                    mechanism.as_str(),
+                    mechanism.retryable(),
+                    started.elapsed().as_millis(),
                 );
+                // NOTE: same reason as a failed pull: the client is held across
+                // rounds, so a closed connection kept here is never replaced.
+                if mechanism == crate::imap::link::Mechanism::Closed {
+                    return Err(anyhow!(
+                        "probing `{folder}` found the connection closed"
+                    ));
+                }
                 continue;
             }
         }
@@ -609,14 +719,20 @@ fn sweep_once(
                 mailbox: folder.clone(),
                 uid,
                 at: at.clone(),
+                payload: "{}".to_owned(),
             });
         }
     }
 
-    Ok(interval)
-}
+    // NOTE: a refused credential is waited out rather than retried at the
+    // account's own pace: nothing changes inside the machine until a person
+    // replaces it, so an interval of minutes only spends round-trips.
+    if auth_refused {
+        return Ok((interval.max(Duration::from_secs(3600)), failures));
+    }
 
-/// Reads an `imap.interval` span, in seconds, minutes or hours.
+    Ok((interval, failures))
+}
 ///
 /// Deliberately the small grammar a sweep needs rather than the whole span
 /// language retention uses: a sweep is measured against a running process, not
@@ -725,5 +841,15 @@ mod tests {
         assert_eq!(parse_interval("2h"), Some(Duration::from_secs(7200)));
         assert_eq!(parse_interval("5"), None);
         assert_eq!(parse_interval("m"), None);
+    }
+
+    #[test]
+    fn a_failed_round_widens_the_wait_up_to_the_ceiling() {
+        let base = Duration::from_secs(300);
+
+        assert_eq!(sweep_backoff(base, 1), Duration::from_secs(600));
+        assert_eq!(sweep_backoff(base, 2), Duration::from_secs(1200));
+        assert_eq!(sweep_backoff(base, 3), Duration::from_secs(1800));
+        assert_eq!(sweep_backoff(base, 9), Duration::from_secs(1800));
     }
 }

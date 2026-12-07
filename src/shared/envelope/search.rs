@@ -53,6 +53,14 @@ pub struct EnvelopeSearchCommand {
     /// in the order it would have anyway.
     #[arg(long)]
     pub thread: bool,
+    /// Ask the server before answering instead of reading the local cache
+    /// alone.
+    ///
+    /// Probing each folder the query covers, catching up the ones behind, and
+    /// reading a folder the cache does not cover from the server. Without it
+    /// a search never touches the network and never writes to the cache.
+    #[arg(long)]
+    pub refresh: bool,
     /// Filter and sort query.
     ///
     /// Conditions: `date <yyyy-mm-dd>`, `after <yyyy-mm-dd>`,
@@ -96,6 +104,7 @@ impl EnvelopeSearchCommand {
                 page_size,
                 self.has_attachment,
                 self.thread,
+                self.refresh,
             )?
         } else {
             client.search_envelopes_scoped(
@@ -105,6 +114,7 @@ impl EnvelopeSearchCommand {
                 page_size,
                 self.has_attachment,
                 self.thread,
+                self.refresh,
             )?
         };
         let provenance = client.search_provenance();

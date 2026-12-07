@@ -127,10 +127,13 @@ impl EnvelopeListCommand {
                 // NOTE: a folder the server would not describe is not a folder
                 // with nothing new, so the page says its freshness was not
                 // confirmed rather than passing itself off as the present.
-                if matches!(freshness, crate::imap::backend::Probe::Unreachable) {
+                if let crate::imap::backend::Probe::Unreachable(mechanism) = freshness {
                     provenance.stale = Some(StaleCache {
                         missing: 0,
-                        reason: StaleReason::Unreachable,
+                        reason: match mechanism {
+                            crate::imap::link::Mechanism::Timeout => StaleReason::Timeout,
+                            _ => StaleReason::Unreachable,
+                        },
                         hint: None,
                     });
                 }

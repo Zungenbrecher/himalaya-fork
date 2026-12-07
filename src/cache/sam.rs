@@ -20,6 +20,7 @@
 //! signature stripped: what someone signs every message with is not what the
 //! messages say, and it would otherwise sit in every block for ever.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -205,6 +206,20 @@ pub struct SamBlock {
     /// message is the quadratic cost this change removes.
     sealed: bool,
 
+    /// Where the SEAL section starts in this block's file, `0` before the first
+    /// seal.
+    ///
+    /// Kept so a block that grows after being sealed can drop the stale section
+    /// instead of appending a second copy of the transition arrays: the arrays
+    /// are derived from the whole text, and the old ones no longer describe it.
+    seal_at: u64,
+
+    /// The file's size when this block was read as metadata.
+    ///
+    /// A metadata-only block holds neither text nor transitions, so `bytes()`
+    /// would understate it; the file size is what the claim states for it.
+    disk_bytes: u64,
+
     /// State `i`'s longest string length, and the state its suffix links to.
     len: Vec<i32>,
     link: Vec<i32>,
@@ -231,6 +246,12 @@ impl SamBlock {
     /// reaches the disk is smaller, because a sealed block keeps neither `len`
     /// nor `link`: nothing reads them once the block stops growing.
     pub fn bytes(&self) -> u64 {
+        // NOTE: a block read as metadata holds neither text nor transitions;
+        // its file size is the only honest answer.
+        if self.text.is_empty() && self.disk_bytes > 0 {
+            return self.disk_bytes;
+        }
+
         let text = self.text.len() as u64;
         let docs = self.docs.len() as u64 * 12;
 
@@ -262,6 +283,11 @@ impl SamBlock {
         let subject = spelled(subject);
 
         let start = self.text.len() as u32;
+
+        // NOTE: new text invalidates the transition arrays written at the last
+        // seal. Clearing the flag is what makes the next seal drop that section
+        // and write one that describes the block as it now stands.
+        self.sealed = false;
 
         // NOTE: the range is the earliest and latest date the block holds, not
         // the first and last one pushed. A rebuild appends newest first, so a
@@ -563,6 +589,11 @@ pub struct SamStore {
     dir: PathBuf,
     config: SamConfig,
     blocks: Vec<SamBlock>,
+    /// Indices into `blocks` whose text and transitions are still on disk.
+    ///
+    /// Filled by `open_for_append`: a sync needs the dates and the documents of
+    /// the older blocks, never their bytes. A search reads them first.
+    unloaded: Vec<usize>,
     /// Whether the newest block took anything since it was last written.
     dirty: bool,
 }
@@ -606,8 +637,102 @@ impl SamStore {
             dir: dir.to_path_buf(),
             config,
             blocks,
+            unloaded: Vec::new(),
             dirty: false,
         })
+    }
+
+    /// Opens the store to append, reading only the block that can still grow.
+    ///
+    /// Every older block is read as metadata: the sync path needs their dates and
+    /// their documents, not their text. `search` reads the rest before matching,
+    /// so an append-mode store is never a partial answer.
+    pub fn open_for_append(dir: &Path, config: SamConfig) -> Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("cannot create the sam directory {}", dir.display()))?;
+
+        let mut metas: Vec<(PathBuf, SamBlock)> = Vec::new();
+
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sam") {
+                continue;
+            }
+
+            match load_meta(&path) {
+                Ok(meta) => metas.push((path, meta)),
+                Err(err) => {
+                    // NOTE: 同一个取舍：读不出来的块丢掉，自动机是派生状态。
+                    eprintln!("dropping unreadable sam block {}: {err}", path.display());
+                }
+            }
+        }
+
+        metas.sort_by(|(_, a), (_, b)| a.from_date.cmp(&b.from_date));
+
+        let last = metas.len().saturating_sub(1);
+        let mut blocks: Vec<SamBlock> = Vec::with_capacity(metas.len());
+        let mut unloaded: Vec<usize> = Vec::new();
+
+        for (index, (path, meta)) in metas.into_iter().enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+
+            if index == last {
+                match load(&path) {
+                    Ok(mut block) => {
+                        block.file = name;
+                        blocks.push(block);
+                        continue;
+                    }
+                    Err(err) => eprintln!("sam: cannot read the writable block: {err:#}"),
+                }
+            }
+
+            let mut block = meta;
+            block.file = name;
+            unloaded.push(blocks.len());
+            blocks.push(block);
+        }
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            config,
+            blocks,
+            unloaded,
+            dirty: false,
+        })
+    }
+
+    /// Reads the blocks opened as metadata, before a search walks them.
+    fn ensure_loaded(&mut self) -> Result<()> {
+        if self.unloaded.is_empty() {
+            return Ok(());
+        }
+
+        let dir = self.dir.clone();
+
+        for index in std::mem::take(&mut self.unloaded) {
+            let Some(name) = self
+                .blocks
+                .get(index)
+                .and_then(|block| block.file.clone())
+            else {
+                continue;
+            };
+
+            match load(&dir.join(&name)) {
+                Ok(mut block) => {
+                    block.file = Some(name);
+                    self.blocks[index] = block;
+                }
+                Err(err) => eprintln!("sam: cannot read block {name}: {err:#}"),
+            }
+        }
+
+        Ok(())
     }
 
     /// Appends one message, spilling and evicting as the budget requires.
@@ -689,7 +814,8 @@ impl SamStore {
             return Ok(());
         };
 
-        seal_block(&dir.join(&name), block)?;
+        let at = seal_block(&dir.join(&name), block)?;
+        block.seal_at = at;
         block.sealed = true;
 
         Ok(())
@@ -728,7 +854,15 @@ impl SamStore {
     }
 
     /// The messages whose text contains `pattern`, newest block first.
-    pub fn search(&self, pattern: &[u8]) -> Vec<(String, u32)> {
+    ///
+    /// `&mut` because a store opened to append carries blocks it has not read
+    /// yet: matching reads them first, so the answer covers every block either
+    /// way.
+    pub fn search(&mut self, pattern: &[u8]) -> Vec<(String, u32)> {
+        if let Err(err) = self.ensure_loaded() {
+            eprintln!("sam: {err:#}");
+        }
+
         let mut uids = Vec::new();
 
         for block in self.blocks.iter().rev() {
@@ -809,7 +943,11 @@ fn append_record(
 /// automaton, and a sealed block never grows again. Dropping them takes a block
 /// from 31 MB to 17.5 MB on this account's mail, and the reader loses nothing —
 /// matching walks transitions and never consults either.
-fn seal_block(path: &Path, block: &SamBlock) -> Result<()> {
+///
+/// The section starts where the previous one did, so a block that grew after
+/// being sealed replaces its stale transitions instead of stacking a second
+/// copy behind them. Answers the offset of the section it wrote.
+fn seal_block(path: &Path, block: &SamBlock) -> Result<u64> {
     use std::io::{Seek, SeekFrom, Write as _};
 
     let (_, _, edge_start, edges) = block.packed();
@@ -829,35 +967,189 @@ fn seal_block(path: &Path, block: &SamBlock) -> Result<()> {
     }
 
     {
+        // NOTE: 一读一写同一个句柄，`set_len` 才切得掉旧的 SEAL 段。以前这里用
+        // `append` 打开，任何 `write` 都落到末尾，旧段只能留着 —— 块每长一次，
+        // 文件就多一份转移表。
         let mut file = std::fs::OpenOptions::new()
-            .append(true)
+            .read(true)
+            .write(true)
             .open(path)
-            .with_context(|| format!("cannot append to {}", path.display()))?;
+            .with_context(|| format!("cannot open {}", path.display()))?;
 
+        let base = if block.seal_at > 0 {
+            block.seal_at
+        } else {
+            file.metadata()
+                .with_context(|| format!("cannot stat {}", path.display()))?
+                .len()
+        };
+
+        file.set_len(base)
+            .with_context(|| format!("cannot truncate {}", path.display()))?;
+        file.seek(SeekFrom::Start(base))?;
         file.write_all(&out)
             .with_context(|| format!("cannot append to {}", path.display()))?;
-
         file.flush().ok();
+
+        // NOTE: 标志位要在写句柄上改。`append` 打开时 `seek` 回去也写不到头部 ——
+        // 那个位会一直停在 0，读者于是把封存段当成记录，自动机等于没写。
+        file.seek(SeekFrom::Start(4))?;
+        file.write_all(&[1])?;
+        file.flush().ok();
+
+        Ok(base)
     }
-
-    // NOTE: 标志位要用另一个句柄改。以 `append` 打开的句柄上任何 `write` 都落到
-    // 文件末尾（O_APPEND），`seek` 回去也写不到头部 —— 那个位会一直停在 0，读者
-    // 于是把封存段当成记录，自动机等于没写。
-    let mut flags = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .with_context(|| format!("cannot reopen {}", path.display()))?;
-
-    flags.seek(SeekFrom::Start(4))?;
-    flags.write_all(&[1])?;
-    flags.flush().ok();
-
-    Ok(())
 }
 
 fn write_str(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&(text.len() as u32).to_le_bytes());
     out.extend_from_slice(text.as_bytes());
+}
+
+/// Reads a block's shape without its text or its transitions.
+///
+/// The sync path appends to the newest block only; the older ones are needed for
+/// their dates, their documents and their file size — never for their bytes.
+/// Reading those whole is what kept the automaton off the sync path in the first
+/// place, so this walks the records and seeks past every text and transition.
+fn load_meta(path: &Path) -> Result<SamBlock> {
+    use std::io::{BufReader, Seek, SeekFrom};
+
+    let file =
+        std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let mut reader = BufReader::new(file);
+
+    let mut magic = [0u8; 4];
+    reader
+        .read_exact(&mut magic)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+
+    if magic != *MAGIC {
+        bail!("not a sam block (or a block from before this format)");
+    }
+
+    let mut flags = [0u8; 1];
+    reader.read_exact(&mut flags)?;
+    let mut sealed = flags[0] & 1 == 1;
+
+    let mut from_date = read_meta_str(&mut reader)?;
+    let mut to_date = String::new();
+    let mut docs: Vec<SamDoc> = Vec::new();
+    let mut seal_at = 0u64;
+
+    loop {
+        let mut marker = [0u8; 1];
+
+        match reader.read(&mut marker) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+
+        match marker[0] {
+            1 => {
+                let Ok(uid) = read_meta_u32(&mut reader) else {
+                    break;
+                };
+                let Ok(folder) = read_meta_str(&mut reader) else {
+                    break;
+                };
+                let Ok(date) = read_meta_str(&mut reader) else {
+                    break;
+                };
+                let (Ok(start), Ok(len)) = (read_meta_u32(&mut reader), read_meta_u32(&mut reader))
+                else {
+                    break;
+                };
+
+                if reader.seek(SeekFrom::Current(len as i64)).is_err() {
+                    break;
+                }
+
+                if from_date.is_empty() || date < from_date {
+                    from_date = date.clone();
+                }
+                if date > to_date {
+                    to_date = date;
+                }
+
+                docs.push(SamDoc {
+                    uid,
+                    folder,
+                    start,
+                    len,
+                });
+            }
+            2 => {
+                // NOTE: marker 已经吃掉一个字节，所以段的起点是当前位置减一。
+                seal_at = reader
+                    .stream_position()
+                    .map(|at| at.saturating_sub(1))
+                    .unwrap_or(0);
+
+                let Ok(date) = read_meta_str(&mut reader) else {
+                    break;
+                };
+                if date > to_date {
+                    to_date = date;
+                }
+
+                let Ok(edge_start_count) = read_meta_u32(&mut reader) else {
+                    break;
+                };
+                if reader
+                    .seek(SeekFrom::Current(edge_start_count as i64 * 4))
+                    .is_err()
+                {
+                    break;
+                }
+
+                let Ok(edge_count) = read_meta_u32(&mut reader) else {
+                    break;
+                };
+                if reader
+                    .seek(SeekFrom::Current(edge_count as i64 * 5))
+                    .is_err()
+                {
+                    break;
+                }
+
+                sealed = true;
+            }
+            _ => break,
+        }
+    }
+
+    Ok(SamBlock {
+        from_date,
+        to_date,
+        docs,
+        text: Vec::new(),
+        automaton: None,
+        file: None,
+        sealed,
+        seal_at,
+        disk_bytes: size,
+        len: Vec::new(),
+        link: Vec::new(),
+        edge_start: Vec::new(),
+        edges: Vec::new(),
+    })
+}
+
+fn read_meta_u32<R: Read>(reader: &mut R) -> Result<u32> {
+    let mut bytes = [0u8; 4];
+    reader.read_exact(&mut bytes)?;
+
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_meta_str<R: Read>(reader: &mut R) -> Result<String> {
+    let len = read_meta_u32(reader)? as usize;
+    let mut bytes = vec![0u8; len];
+    reader.read_exact(&mut bytes)?;
+
+    Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
 /// Reads a block back.
@@ -878,6 +1170,7 @@ fn load(path: &Path) -> Result<SamBlock> {
     let mut edge_start: Vec<u32> = Vec::new();
     let mut edges: Vec<(u8, i32)> = Vec::new();
     let mut sealed = false;
+    let mut seal_at = 0u64;
 
     // NOTE: 头部占 5 字节：magic + flags。flags 在封存时被改写，所以读它只是
     // 告诉读者有没有自动机段。
@@ -930,6 +1223,9 @@ fn load(path: &Path) -> Result<SamBlock> {
                 text.extend_from_slice(bytes);
             }
             2 => {
+                // NOTE: marker 已经吃掉一个字节，所以段的起点是当前位置减一。
+                seal_at = reader.pos().saturating_sub(1);
+
                 let Ok(date) = reader.string() else { break };
                 if date > to_date {
                     to_date = date;
@@ -969,7 +1265,17 @@ fn load(path: &Path) -> Result<SamBlock> {
     }
 
     Ok(build_block(
-        from_date, to_date, docs, text, len, link, edge_start, edges, sealed,
+        from_date,
+        to_date,
+        docs,
+        text,
+        len,
+        link,
+        edge_start,
+        edges,
+        sealed,
+        seal_at,
+        raw.len() as u64,
     ))
 }
 
@@ -984,6 +1290,8 @@ fn build_block(
     edge_start: Vec<u32>,
     edges: Vec<(u8, i32)>,
     sealed: bool,
+    seal_at: u64,
+    disk_bytes: u64,
 ) -> SamBlock {
     SamBlock {
         from_date,
@@ -993,6 +1301,8 @@ fn build_block(
         automaton: None,
         file: None,
         sealed,
+        seal_at,
+        disk_bytes,
         len,
         link,
         edge_start,
@@ -1007,6 +1317,11 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Where the cursor stands: the offset of the next byte to be read.
+    fn pos(&self) -> u64 {
+        self.at as u64
+    }
+
     /// One byte, or `None` at the end — which is where a half-written record
     /// leaves a reader.
     fn maybe_byte(&mut self) -> Option<u8> {

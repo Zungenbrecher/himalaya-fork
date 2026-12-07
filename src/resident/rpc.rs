@@ -146,6 +146,8 @@ struct Request {
     #[serde(default)]
     thread: bool,
     #[serde(default)]
+    refresh: bool,
+    #[serde(default)]
     query: Vec<String>,
     #[serde(default)]
     ids: Vec<String>,
@@ -277,6 +279,7 @@ fn run(body: &str, pool: &Pool, config_paths: &[PathBuf]) -> Result<Vec<String>>
                 recipient: request.recipient,
                 has_attachment: request.has_attachment,
                 thread: request.thread,
+                refresh: request.refresh,
                 // NOTE: an empty vector and no query are the same request: the
                 // command takes `None` for "no filter", and an empty `and`
                 // list would be a different thing to evaluate.
@@ -603,9 +606,9 @@ fn probe_parallel(
                     break;
                 };
 
-                let probe = client
-                    .probe(&folder)
-                    .unwrap_or(crate::imap::backend::Probe::Unreachable);
+                let probe = client.probe(&folder).unwrap_or(
+                    crate::imap::backend::Probe::Unreachable(crate::imap::link::Mechanism::Other),
+                );
 
                 if send.send((folder, probe)).is_err() {
                     break;
@@ -804,6 +807,7 @@ pub fn forward_envelope_search(
     recipient: bool,
     has_attachment: bool,
     thread: bool,
+    refresh: bool,
     query: &[String],
     json: bool,
 ) -> Option<Answer> {
@@ -815,6 +819,7 @@ pub fn forward_envelope_search(
         "recipient": recipient,
         "has_attachment": has_attachment,
         "thread": thread,
+        "refresh": refresh,
         "query": query,
         "json": json,
     })
