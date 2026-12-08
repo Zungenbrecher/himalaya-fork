@@ -100,7 +100,7 @@ pub struct Job {
 fn held_condition(structure: &str) -> &'static str {
     match structure {
         STRUCTURE_BODIES => "raw IS NOT NULL",
-        STRUCTURE_INDEX => "rowid IN (SELECT rowid FROM messages_fts)",
+        STRUCTURE_INDEX => "rowid IN (SELECT rowid FROM body_fts)",
         _ => "1 = 1",
     }
 }

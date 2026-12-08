@@ -1039,6 +1039,7 @@ impl ImapClient {
             }
         }
 
+        let mut cache_asked = false;
         // The cache is asked second, and asked without fetching: a search is
         // not a reason to pull megabytes, so what the local index and the local
         // envelopes answer is what this layer can answer. Anything it cannot is
@@ -1053,6 +1054,7 @@ impl ImapClient {
             absent_window,
             provenance,
         ) {
+            cache_asked = true;
             // NOTE: 自动机覆盖的那段时间已经问过了，而且答的是“没有”。留着这些
             // 候选只会让逐封匹配重扫一遍已知为空的区间 —— 那正是 claim 要省的时间。
             if let Some((from, to)) = absent_window {
@@ -1101,6 +1103,11 @@ impl ImapClient {
 
         // Nothing answered locally and no surface would: the cache answers
         // last, this time allowed to fetch a body the retention span dropped.
+        // A cache already asked and found empty is not asked a second time
+        // unless a body clause could fetch something back.
+        if cache_asked && !has_body_clause(query.and_then(|query| query.filter.as_ref())) {
+            return Ok(Vec::new());
+        }
         self.search_cache(mailbox, query, page, page_size, by_thread, true, absent_window, provenance)
     }
 
@@ -1295,13 +1302,21 @@ impl ImapClient {
             );
         }
 
-        let threads = cache.read_threads(CACHE_ACCOUNT, mailbox, uid_validity);
-
         let span = diag::Span::new();
-        // The query carries no `body` clause on this path — one would have
-        // been answered by `search_mailbox_cached_by_body` above — so no body
-        // is read and none is asked for.
-        let mut cached = cache.read_envelopes_without_bodies(CACHE_ACCOUNT, mailbox, uid_validity);
+        // The index names the candidates before any envelope is read: a
+        // `subject`, `from` or `to` clause the header index can answer narrows
+        // the read to its uids. A filter it cannot answer leaves the whole
+        // mailbox to the matcher, as before.
+        let narrowed = indexed_candidates(filter, cache, mailbox, uid_validity);
+
+        let mut cached = match narrowed.as_ref() {
+            Some(uids) if uids.is_empty() => Vec::new(),
+            Some(uids) => {
+                let uids: Vec<u32> = uids.iter().copied().collect();
+                cache.read_envelopes_by_uids(CACHE_ACCOUNT, mailbox, uid_validity, &uids)
+            }
+            None => cache.read_envelopes_without_bodies(CACHE_ACCOUNT, mailbox, uid_validity),
+        };
         // Newest first: the answer is ordered by `Date:`, so a search that will
         // keep only its head should walk that order rather than the arrival
         // one. The two agree most of the time, and disagree exactly when a
@@ -1313,13 +1328,10 @@ impl ImapClient {
                 .cmp(&left.envelope.date)
                 .then_with(|| right.uid.cmp(&left.uid))
         });
-        let candidates = cached.len();
-
-        // The index answers what it can: a `from` or `to` clause narrows the
-        // rows to the postings of its own tokens, so an envelope is matched
-        // only where a posting put it. What the index cannot answer leaves
-        // every row a candidate, the shared matcher deciding as before.
-        let narrowed = indexed_candidates(filter, cache, mailbox);
+        let candidates = match narrowed.as_ref() {
+            Some(uids) => uids.len(),
+            None => cached.len(),
+        };
 
         // A `Date:`-ordered answer can stop as soon as it holds what the page
         // asks for. A caller asking another order needs the whole set before it
@@ -1360,13 +1372,21 @@ impl ImapClient {
             }
         }
 
-        place_threads(&mut envelopes, &threads);
+        // NOTE: a thread row and a term hit say something about an answer, so
+        // an empty answer derives neither. A mailbox's worth of thread rows is
+        // not what a search that finds nothing should pay for.
+        let mut hits: HashMap<u32, u32> = HashMap::new();
+        let mut bulk: HashMap<String, bool> = HashMap::new();
+        if !envelopes.is_empty() {
+            let threads = cache.read_threads(CACHE_ACCOUNT, mailbox, uid_validity);
+            place_threads(&mut envelopes, &threads);
 
-        // What the query names, in the mailbox's own terms: a query whose
-        // text is a term ranks the messages holding it ahead of the messages
-        // merely matching the same letters.
-        let hits = term_hits(&query_terms(filter), cache, mailbox);
-        let bulk = bulk_senders(&envelopes, cache);
+            // What the query names, in the mailbox's own terms: a query whose
+            // text is a term ranks the messages holding it ahead of the messages
+            // merely matching the same letters.
+            hits = term_hits(&query_terms(filter), cache, mailbox);
+            bulk = bulk_senders(&envelopes, cache);
+        }
 
         diag::cost!(
             "op=eval kind={} mailbox={} candidates={candidates} hits={} elapsed_ms={}",
@@ -1763,7 +1783,7 @@ impl ImapClient {
         //
         // The borrow ends with the block: a body clause below is answered by
         // a fetch, and a fetch is a mutable borrow of the client.
-        let threads = {
+        {
             let Some(cache) = self.cache() else {
                 cache_declines(mailbox, "cache-absent");
                 return Ok(None);
@@ -1780,9 +1800,7 @@ impl ImapClient {
                 cache_declines(mailbox, "cache-incomplete");
                 return Ok(None);
             }
-
-            cache.read_threads(CACHE_ACCOUNT, mailbox, uid_validity)
-        };
+        }
 
         let filter = query.and_then(|q| q.filter.as_ref());
         if filter.is_some_and(|filter| has_body_clause(Some(filter))) {
@@ -1840,13 +1858,16 @@ impl ImapClient {
             }
         }
 
-        place_threads(&mut envelopes, &threads);
-
-        // What the query names, in the mailbox's own terms: a query whose
-        // text is a term ranks the messages holding it ahead of the messages
-        // merely matching the same letters.
-        let hits = term_hits(&query_terms(filter), cache, mailbox);
-        let bulk = bulk_senders(&envelopes, cache);
+        // NOTE: an empty answer derives no thread and no term hit; a mailbox's
+        // worth of thread rows is not what finding nothing should pay for.
+        let mut hits: HashMap<u32, u32> = HashMap::new();
+        let mut bulk: HashMap<String, bool> = HashMap::new();
+        if !envelopes.is_empty() {
+            let threads = cache.read_threads(CACHE_ACCOUNT, mailbox, uid_validity);
+            place_threads(&mut envelopes, &threads);
+            hits = term_hits(&query_terms(filter), cache, mailbox);
+            bulk = bulk_senders(&envelopes, cache);
+        }
 
         diag::cost!(
             "op=eval kind=substring mailbox={} candidates={candidates} hits={} elapsed_ms={}",
@@ -2004,14 +2025,6 @@ impl ImapClient {
         // asked to narrow itself instead.
         const BODY_CANDIDATE_CAP: usize = 500;
 
-        let threads = {
-            let Some(cache) = self.cache() else {
-                cache_declines(mailbox, "cache-absent");
-                return Ok(None);
-            };
-            cache.read_threads(CACHE_ACCOUNT, mailbox, uid_validity)
-        };
-
         // The clauses around the body, with the body's own contribution
         // lifted out: a body names a meaning, not a set of candidates. One
         // the relaxation cannot lift — under `or` or under `not` — leaves
@@ -2022,7 +2035,7 @@ impl ImapClient {
         // the account: its hits are a substring match over the parsed text,
         // and the residual clauses narrow them further.
         let fts_hits = self.cache().and_then(|cache| {
-            cache.search_fts(CACHE_ACCOUNT, mailbox, uid_validity, &body_terms)
+            cache.search_body_fts(CACHE_ACCOUNT, mailbox, uid_validity, &body_terms)
         });
         let narrows = match &residual {
             None => true,
@@ -2265,10 +2278,14 @@ impl ImapClient {
             .map(|message| message.envelope)
             .collect();
 
-        place_threads(&mut envelopes, &threads);
-
-        let hits = term_hits(&query_terms(Some(filter)), cache, mailbox);
-        let bulk = bulk_senders(&envelopes, cache);
+        let mut hits: HashMap<u32, u32> = HashMap::new();
+        let mut bulk: HashMap<String, bool> = HashMap::new();
+        if !envelopes.is_empty() {
+            let threads = cache.read_threads(CACHE_ACCOUNT, mailbox, uid_validity);
+            place_threads(&mut envelopes, &threads);
+            hits = term_hits(&query_terms(Some(filter)), cache, mailbox);
+            bulk = bulk_senders(&envelopes, cache);
+        }
 
         // Assigned after the cache's last use: the pending block is built
         // while the cache is borrowed, and belongs to the client, not to it.
@@ -2989,6 +3006,8 @@ impl ImapClient {
                     uid_validity,
                     message.uid,
                     &message.envelope.subject,
+                    &address_text(&message.envelope.from),
+                    &address_text(&message.envelope.to),
                     &body_text,
                 )
                 .is_none()
@@ -3815,6 +3834,8 @@ fn first_round(body: &str) -> &str {
 
                 let envelope = envelopes.get(uid);
                 let subject = envelope.map(|e| e.subject.as_str()).unwrap_or("");
+                let sender = envelope.map(|e| address_text(&e.from)).unwrap_or_default();
+                let recipients = envelope.map(|e| address_text(&e.to)).unwrap_or_default();
                 let addresses = envelope
                     .map(|e| message_address_tokens(e, &parsed))
                     .unwrap_or_default();
@@ -3836,6 +3857,8 @@ fn first_round(body: &str) -> &str {
                             uid_validity,
                             *uid,
                             subject,
+                            &sender,
+                            &recipients,
                             &body_text,
                         )
                         .is_none()
@@ -4722,6 +4745,8 @@ fn index_cached(
                 uid_validity,
                 message.uid,
                 &message.envelope.subject,
+                &address_text(&message.envelope.from),
+                &address_text(&message.envelope.to),
                 &body_text,
             )
             .is_none()
@@ -4923,6 +4948,19 @@ fn body_tokens(message: &Message) -> HashSet<String> {
 ///
 /// This is how a person is found without knowing the language of their
 /// name: `radovan` and `vykopalova` are names, not words.
+/// The text of a set of addresses, name and email both, so a header search
+/// finds a person by either half without the index learning a vocabulary.
+fn address_text(addresses: &[Address]) -> String {
+    addresses
+        .iter()
+        .map(|address| match address.name.as_deref() {
+            Some(name) if !name.is_empty() => format!("{name} <{}>", address.email),
+            _ => address.email.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn message_address_tokens(envelope: &Envelope, message: &Message) -> HashSet<String> {
     let mut tokens = HashSet::new();
 
@@ -5104,64 +5142,89 @@ fn rank_of(envelope: &Envelope, hits: &HashMap<u32, u32>, bulk: &HashMap<String,
 /// `not`: a disjunction cannot be intersected, and a token the index never
 /// kept says nothing about what the mailbox holds — the candidate set stays
 /// a superset, the shared matcher still deciding each row.
+/// The uids the filter's `subject`, `from` and `to` clauses name, intersected;
+/// `None` when a clause the header index cannot answer leaves every cached
+/// message a candidate.
 fn indexed_candidates(
     filter: Option<&SearchEmailsFilterQuery>,
     cache: &ImapCache,
     mailbox: &str,
+    uid_validity: u32,
 ) -> Option<HashSet<u32>> {
-    let terms = address_terms(filter?)?;
-    let mut narrowed: Option<HashSet<u32>> = None;
-
-    for term in terms {
-        let postings: HashSet<u32> = cache
-            .find_term(CACHE_ACCOUNT, &term)
-            .into_iter()
-            .filter(|(found, _)| found == mailbox)
-            .map(|(_, uid)| uid)
-            .collect();
-
-        // A token the index never kept is not a token with no match.
-        if postings.is_empty() {
-            continue;
-        }
-
-        narrowed = Some(match narrowed {
-            None => postings,
-            Some(previous) => previous.intersection(&postings).copied().collect(),
-        });
-
-        if narrowed.as_ref().is_some_and(HashSet::is_empty) {
-            return narrowed;
-        }
-    }
-
-    narrowed
-}
-
-/// The tokens a filter's `from` and `to` clauses name, `None` when a
-/// disjunction or a body clause means the index cannot answer it alone.
-fn address_terms(filter: &SearchEmailsFilterQuery) -> Option<Vec<String>> {
     use SearchEmailsFilterQuery as Q;
 
-    fn walk(filter: &SearchEmailsFilterQuery, terms: &mut Vec<String>) -> bool {
+    fn intersect(narrowed: &mut Option<HashSet<u32>>, set: HashSet<u32>) {
+        *narrowed = Some(match narrowed.take() {
+            Some(previous) => previous.intersection(&set).copied().collect(),
+            None => set,
+        });
+    }
+
+    fn walk(
+        filter: &SearchEmailsFilterQuery,
+        cache: &ImapCache,
+        mailbox: &str,
+        uid_validity: u32,
+        narrowed: &mut Option<HashSet<u32>>,
+    ) -> bool {
         match filter {
-            Q::And(left, right) => walk(left, terms) && walk(right, terms),
-            Q::Not(inner) => walk(inner, terms),
-            Q::From(pattern) | Q::To(pattern) => {
-                terms.extend(glossary::tokens(pattern));
+            // An `and` is narrowed by either side: the other side is evaluated
+            // by the matcher after the read, so a superset is a safe candidate
+            // set.
+            Q::And(left, right) => {
+                let left = walk(left, cache, mailbox, uid_validity, narrowed);
+                let right = walk(right, cache, mailbox, uid_validity, narrowed);
+                left || right
+            }
+            Q::Subject(pattern) => {
+                let Some(set) = cache.search_headers_fts(
+                    CACHE_ACCOUNT,
+                    mailbox,
+                    uid_validity,
+                    "subject",
+                    std::slice::from_ref(pattern),
+                ) else {
+                    return false;
+                };
+                intersect(narrowed, set);
                 true
             }
-            Q::Or(..) => false,
-            _ => true,
+            Q::From(pattern) => {
+                let Some(set) = cache.search_headers_fts(
+                    CACHE_ACCOUNT,
+                    mailbox,
+                    uid_validity,
+                    "sender",
+                    std::slice::from_ref(pattern),
+                ) else {
+                    return false;
+                };
+                intersect(narrowed, set);
+                true
+            }
+            Q::To(pattern) => {
+                let Some(set) = cache.search_headers_fts(
+                    CACHE_ACCOUNT,
+                    mailbox,
+                    uid_validity,
+                    "recipients",
+                    std::slice::from_ref(pattern),
+                ) else {
+                    return false;
+                };
+                intersect(narrowed, set);
+                true
+            }
+            // A negation, a disjunction and a clause the header index does not
+            // answer leave every cached message a candidate; the matcher
+            // decides them after the read.
+            _ => false,
         }
     }
 
-    let mut terms = Vec::new();
-    if !walk(filter, &mut terms) || terms.is_empty() {
-        return None;
-    }
-
-    Some(terms)
+    let mut narrowed = None;
+    walk(filter?, cache, mailbox, uid_validity, &mut narrowed);
+    narrowed
 }
 
 /// How many of the query's terms each message of the mailbox holds, keyed

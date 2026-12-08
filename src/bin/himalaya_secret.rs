@@ -777,7 +777,10 @@ imap.sasl.plain.password.raw = \"v\"
     fn the_blob_round_trips_through_dpapi() {
         let dir = isolate("roundtrip");
 
-        let stored = Store(BTreeMap::from([("yanfeng".to_string(), "code-1".to_string())]));
+        let stored = Store(BTreeMap::from([(
+            "yanfeng".to_string(),
+            Entry::Password("code-1".to_string()),
+        )]));
         stored.save().unwrap();
 
         let blob = std::fs::read(dir.join("secrets.enc")).unwrap();
@@ -788,7 +791,10 @@ imap.sasl.plain.password.raw = \"v\"
 
         let read = Store::load().unwrap();
 
-        assert_eq!(read.0.get("yanfeng").map(String::as_str), Some("code-1"));
+        assert!(matches!(
+            read.0.get("yanfeng"),
+            Some(Entry::Password(value)) if value == "code-1"
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

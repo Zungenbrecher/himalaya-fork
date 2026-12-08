@@ -396,8 +396,18 @@ impl ImapCache {
                 PRIMARY KEY (search_id, account, mailbox, uidvalidity, uid)
             );
 
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            CREATE VIRTUAL TABLE IF NOT EXISTS headers_fts USING fts5(
                 subject,
+                sender,
+                recipients,
+                account UNINDEXED,
+                mailbox UNINDEXED,
+                uidvalidity UNINDEXED,
+                uid UNINDEXED,
+                tokenize = 'trigram'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS body_fts USING fts5(
                 body,
                 account UNINDEXED,
                 mailbox UNINDEXED,
@@ -614,7 +624,7 @@ impl ImapCache {
             let _ = conn.execute(
                 "UPDATE messages SET indexed_at = strftime('%s','now')
                   WHERE indexed_at IS NULL
-                    AND rowid IN (SELECT rowid FROM messages_fts)",
+                    AND rowid IN (SELECT rowid FROM body_fts)",
                 [],
             );
         }
@@ -637,6 +647,38 @@ impl ImapCache {
             }
 
             let _ = conn.execute("UPDATE messages SET unseen = 0", []);
+        }
+
+        // NOTE: an earlier build kept one full-text table over subject and
+        // body. Split it into the two indexes this build reads and drop it:
+        // the subject moves to `headers_fts`, the body to `body_fts`, and the
+        // sender and recipients stay empty until the next indexing pass fills
+        // them. Clearing the new tables first keeps a migration interrupted
+        // halfway from writing the same row twice.
+        let legacy_fts: bool = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                  WHERE type = 'table' AND name = 'messages_fts'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .unwrap_or(false);
+
+        if legacy_fts {
+            let _ = conn.execute("DELETE FROM headers_fts", []);
+            let _ = conn.execute("DELETE FROM body_fts", []);
+            let _ = conn.execute(
+                "INSERT INTO headers_fts(rowid, subject, account, mailbox, uidvalidity, uid)
+                 SELECT rowid, subject, account, mailbox, uidvalidity, uid FROM messages_fts",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT INTO body_fts(rowid, body, account, mailbox, uidvalidity, uid)
+                 SELECT rowid, body, account, mailbox, uidvalidity, uid FROM messages_fts",
+                [],
+            );
+            let _ = conn.execute("DROP TABLE messages_fts", []);
         }
     }
 
@@ -814,7 +856,7 @@ impl ImapCache {
 
     /// The UIDs of a mailbox whose body is held but whose full-text row is not.
     ///
-    /// Read off `messages_fts` rather than `indexed_at`: rows written before the
+    /// Read off `body_fts` rather than `indexed_at`: rows written before the
     /// marker existed carry no timestamp while the index does hold them, so the
     /// marker alone would offer a message the index already answers.
     pub fn uids_without_fts(
@@ -828,7 +870,7 @@ impl ImapCache {
               WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE
                 AND uidvalidity = ?3 AND raw IS NOT NULL
                 AND indexed_at IS NULL
-                AND NOT EXISTS (SELECT 1 FROM messages_fts f WHERE f.rowid = m.rowid)
+                AND NOT EXISTS (SELECT 1 FROM body_fts f WHERE f.rowid = m.rowid)
               ORDER BY uid",
         ) else {
             return Vec::new();
@@ -1062,9 +1104,14 @@ impl ImapCache {
                 continue;
             };
 
-            self.conn
-                .execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rowid])
-                .ok()?;
+            for table in ["headers_fts", "body_fts"] {
+                self.conn
+                    .execute(
+                        &format!("DELETE FROM {table} WHERE rowid = ?1"),
+                        params![rowid],
+                    )
+                    .ok()?;
+            }
             self.conn
                 .execute("DELETE FROM messages WHERE rowid = ?1", params![rowid])
                 .ok()?;
@@ -2061,7 +2108,8 @@ impl ImapCache {
     /// longer exist is a boundary stating nothing.
     pub fn reset_account(&self, account: &str) -> Option<()> {
         for table in [
-            "messages_fts",
+            "headers_fts",
+            "body_fts",
             "messages",
             "mailboxes",
             "terms",
@@ -2108,12 +2156,16 @@ impl ImapCache {
         // NOTE: the full-text rows first, by the key they carry. They hold no
         // rowid into `messages`, so deleting the messages would otherwise leave
         // the terms standing and let a search answer from text nobody holds.
-        self.conn
-            .execute(
-                "DELETE FROM messages_fts WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE",
-                params![account, mailbox],
-            )
-            .ok()?;
+        for table in ["headers_fts", "body_fts"] {
+            self.conn
+                .execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE"
+                    ),
+                    params![account, mailbox],
+                )
+                .ok()?;
+        }
         self.conn
             .execute(
                 "DELETE FROM messages WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE",
@@ -2172,12 +2224,16 @@ impl ImapCache {
     /// about the mail. `indexed_at` goes back to null with the rows, so the next
     /// index pass reads the same bodies and writes them again.
     pub fn clear_index(&self, account: &str, mailbox: &str) -> Option<()> {
-        self.conn
-            .execute(
-                "DELETE FROM messages_fts WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE",
-                params![account, mailbox],
-            )
-            .ok()?;
+        for table in ["headers_fts", "body_fts"] {
+            self.conn
+                .execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE"
+                    ),
+                    params![account, mailbox],
+                )
+                .ok()?;
+        }
 
         self.drop_terms(account, mailbox)?;
 
@@ -2192,11 +2248,13 @@ impl ImapCache {
         Some(())
     }
 
-    /// Writes one message's searchable text into the trigram index, replacing
-    /// whatever an earlier pass wrote for it.
+    /// Writes one message's searchable text into the two trigram indexes,
+    /// replacing whatever an earlier pass wrote for it.
     ///
     /// The rowid is the `messages` one, so a hit maps back to a row without a
-    /// second key to keep in step.
+    /// second key to keep in step. A header row is always written; a body row
+    /// only while there is body text to carry, its absence being what retention
+    /// leaves behind.
     pub fn write_fts(
         &self,
         account: &str,
@@ -2204,6 +2262,8 @@ impl ImapCache {
         uidvalidity: u32,
         uid: u32,
         subject: &str,
+        sender: &str,
+        recipients: &str,
         body: &str,
     ) -> Option<()> {
         let rowid: i64 = self
@@ -2218,16 +2278,17 @@ impl ImapCache {
             .ok()?;
 
         self.conn
-            .execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rowid])
+            .execute("DELETE FROM headers_fts WHERE rowid = ?1", params![rowid])
             .ok()?;
         self.conn
             .execute(
-                "INSERT INTO messages_fts(rowid, subject, body, account, mailbox, uidvalidity, uid)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO headers_fts(rowid, subject, sender, recipients, account, mailbox, uidvalidity, uid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     rowid,
                     subject,
-                    body,
+                    sender,
+                    recipients,
                     account,
                     mailbox,
                     uidvalidity as i64,
@@ -2236,14 +2297,77 @@ impl ImapCache {
             )
             .ok()?;
 
+        self.conn
+            .execute("DELETE FROM body_fts WHERE rowid = ?1", params![rowid])
+            .ok()?;
+        if !body.is_empty() {
+            self.conn
+                .execute(
+                    "INSERT INTO body_fts(rowid, body, account, mailbox, uidvalidity, uid)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        rowid,
+                        body,
+                        account,
+                        mailbox,
+                        uidvalidity as i64,
+                        uid as i64
+                    ],
+                )
+                .ok()?;
+        }
+
         Some(())
     }
 
     /// The UIDs of a mailbox whose indexed body contains every term, `None`
-    /// when the index cannot answer: no row for the account, or a term the
-    /// trigram tokenizer is too short for.
-    pub fn search_fts(
+    /// when the index cannot answer: no body row, an unread body, or a term
+    /// the trigram tokenizer is too short for.
+    pub fn search_body_fts(
         &self,
+        account: &str,
+        mailbox: &str,
+        uidvalidity: u32,
+        terms: &[String],
+    ) -> Option<std::collections::HashSet<u32>> {
+        self.search_fts_terms(
+            "body_fts",
+            None,
+            true,
+            account,
+            mailbox,
+            uidvalidity,
+            terms,
+        )
+    }
+
+    /// The UIDs of a mailbox whose header row contains every term in `field`,
+    /// `None` when the index cannot answer. `field` names the column it
+    /// answers: `subject`, `sender` or `recipients`.
+    pub fn search_headers_fts(
+        &self,
+        account: &str,
+        mailbox: &str,
+        uidvalidity: u32,
+        field: &str,
+        terms: &[String],
+    ) -> Option<std::collections::HashSet<u32>> {
+        self.search_fts_terms(
+            "headers_fts",
+            Some(field),
+            false,
+            account,
+            mailbox,
+            uidvalidity,
+            terms,
+        )
+    }
+
+    fn search_fts_terms(
+        &self,
+        table: &str,
+        field: Option<&str>,
+        needs_raw: bool,
         account: &str,
         mailbox: &str,
         uidvalidity: u32,
@@ -2252,7 +2376,7 @@ impl ImapCache {
         let indexed: i64 = self
             .conn
             .query_row(
-                "SELECT count(*) FROM messages_fts WHERE account = ?1",
+                &format!("SELECT count(*) FROM {table} WHERE account = ?1"),
                 params![account],
                 |row| row.get(0),
             )
@@ -2263,13 +2387,18 @@ impl ImapCache {
 
         // NOTE: 索引只覆盖被索引过的那部分邮件。有正文却从未索引的邮件意味着
         // 这一箱的否定答案不可信 —— 答 None，让搜索回落到子串匹配，而不是把
-        // “索引里没有”说成“邮件里没有”。
+        // “索引里没有”说成“邮件里没有”。头字段的行是每封都写的，只有正文
+        // 行才需要 `raw` 在不在。
+        let raw_clause = if needs_raw { "AND raw IS NOT NULL" } else { "" };
         let unindexed: i64 = self
             .conn
             .query_row(
-                "SELECT count(*) FROM messages
-                  WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE
-                    AND uidvalidity = ?3 AND indexed_at IS NULL AND raw IS NOT NULL",
+                &format!(
+                    "SELECT count(*) FROM messages m
+                      WHERE account = ?1 AND mailbox = ?2 COLLATE NOCASE
+                        AND uidvalidity = ?3 {raw_clause}
+                        AND NOT EXISTS (SELECT 1 FROM {table} f WHERE f.rowid = m.rowid)"
+                ),
                 params![account, mailbox, uidvalidity as i64],
                 |row| row.get(0),
             )
@@ -2288,20 +2417,25 @@ impl ImapCache {
             }
 
             // NOTE: `MATCH` is what lets the trigram index answer: a
-            // `body LIKE '%term%'` reads every row of the table, which is the
-            // cost the index exists to avoid. The term is quoted so a spelling
-            // carrying a hyphen or a star is a string, not syntax.
-            let pattern = format!("\"{}\"", term.replace('"', "\"\""));
+            // `LIKE '%term%'` reads every row of the table, which is the cost
+            // the index exists to avoid. The term is quoted so a spelling
+            // carrying a hyphen or a star is a string, not syntax; the column
+            // filter keeps a `subject` hit out of `sender`.
+            let quoted = format!("\"{}\"", term.replace('"', "\"\""));
+            let pattern = match field {
+                Some(field) => format!("{field}:{quoted}"),
+                None => quoted,
+            };
 
             let mut stmt = self
                 .conn
-                .prepare(
-                    "SELECT uid FROM messages_fts
-                     WHERE messages_fts MATCH ?1
-                       AND account = ?2
-                       AND mailbox = ?3 COLLATE NOCASE
-                       AND uidvalidity = ?4",
-                )
+                .prepare(&format!(
+                    "SELECT uid FROM {table}
+                      WHERE {table} MATCH ?1
+                        AND account = ?2
+                        AND mailbox = ?3 COLLATE NOCASE
+                        AND uidvalidity = ?4"
+                ))
                 .ok()?;
             let rows = stmt
                 .query_map(

@@ -1394,6 +1394,19 @@ mod tests {
         assert_eq!(block.search(b"xxsb1066"), vec![("INBOX".to_string(), 1)]);
     }
 
+    /// Writes a whole block the way an index pass would: the header, one
+    /// record per document, then the sealed transitions.
+    fn store(path: &Path, block: &SamBlock) -> Result<()> {
+        create_block_file(path, block)?;
+        for doc in &block.docs {
+            let start = doc.start as usize;
+            let text = &block.text[start..start + doc.len as usize];
+            append_record(path, doc.uid, &doc.folder, &block.to_date, doc.start, doc.len, text)?;
+        }
+        seal_block(path, block)?;
+        Ok(())
+    }
+
     #[test]
     fn a_block_round_trips() {
         let dir = std::env::temp_dir().join("himalaya-sam-test");
